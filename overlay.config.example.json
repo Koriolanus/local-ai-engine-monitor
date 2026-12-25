@@ -2,5 +2,9 @@
   "baseUrl": "http://127.0.0.1:8080",
   "configPath": "",
   "intervalMs": 1000,
-  "apiKeyEnv": "POLYSTRATA_API_KEY"
+  "apiKeyEnv": "POLYSTRATA_API_KEY",
+  "discovery": true,
+  "discoveryIntervalMs": 5000,
+  "lmsPath": "",
+  "extraEndpoints": []
 }

@@ -32,7 +32,7 @@ try {
   }
   if (-not $ready) { throw "Mock server did not start on port $port" }
 
-  $out = & "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File $overlay -Snapshot -BaseUrl "http://127.0.0.1:$port" 2>&1 | Out-String
+  $out = & "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File $overlay -Snapshot -NoDiscovery -BaseUrl "http://127.0.0.1:$port" 2>&1 | Out-String
   if ($LASTEXITCODE -ne 0) { throw "Overlay exited with code $LASTEXITCODE`n$out" }
   $checks = @(
     "Online = True",

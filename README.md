@@ -1,160 +1,171 @@
-# PolyStrata Overlay
+# PolyStrata Overlay — универсальный монитор локальных движков (v2.0)
 
-Компактный полупрозрачный монитор локального инференса **поверх всех окон Windows**. Один файл PowerShell + WPF, без браузера, установщика и сторонних зависимостей. Создан для [PolyStrata](https://github.com/simplexai-labs/PolyStrata) и показывает то, что важно при работе Qwen4-35B-A3B на 8‑ГБ видеокарте: скорость декодирования и prefill, попадания в кэш промпта, **занятость expert-cache в VRAM**, резерв VRAM, **принятие драфтов**, очередь, а также GPU/CPU/RAM и итоги запросов.
+Компактный полупрозрачный монитор **поверх всех окон Windows**, который сам находит запущенные локальные ИИ-движки и показывает выбранный. Историческое имя сохранено: проект вырос из монитора [PolyStrata](https://github.com/simplexai-labs/PolyStrata), и его подробный вид никуда не делся — он просто стал одним из адаптеров.
 
-![PolyStrata Overlay: живой пример поверх рабочего стола](docs/preview.png)
+Один PowerShell-скрипт и WPF: без браузера, установщика, Electron и сторонних runtime-зависимостей. `docs/preview.png` — настоящий рендер окна из скрытого UI-теста, а не монтаж.
 
-> Это независимый наборный виджет сообщества, не официальный проект PolyStrata. Он не содержит кода движка или игры и работает только через публичный HTTP API сервера.
+![Монитор движков: Ollama, загруженная модель и переключатель 1/3](docs/preview.png)
 
-## Чем отличается от существующих мониторов
+## Что видно теперь
 
-Идея «показывать метрики локального LLM» не новая, и мы **не первый always-on-top виджет для PolyStrata**. Вот честное сравнение с двумя близкими открытыми проектами (проверено 25 декабря 2026):
-
-| | **PolyStrata Overlay** | [DingoOz/llm-visuals](https://github.com/DingoOz/llm-visuals) | [aleksandrreva-eng/llama-monitor](https://github.com/aleksandrreva-eng/llama-monitor) |
+| Движок / семейство | Как определяется | Что показывает | Чего честно не знает |
 |---|---|---|---|
-| Форма | Полупрозрачный always-on-top **виджет рабочего стола** (WPF) | Терминальный truecolor-дашборд (Rust/ratatui) | Always-on-top виджет Windows 11 (Tauri/Svelte) |
-| Установка | **Ничего не ставить**: встроенный Windows PowerShell 5.1 + `.bat` | Rust-сборка или релизный бинарник | `.msi` из релиза v0.1.0; адаптер Strata есть в `main`, но не в этом релизе |
-| Охват движков | Только **PolyStrata** (`/metrics`, `/v1/status`) | Широкий: llama.cpp, Ollama, vLLM, SGLang, Strata и др. | llama.cpp, vLLM, Ollama, OpenAI-совместимые профили; Strata/PolyStrata — в `main` |
-| Поля PolyStrata | expert slots, expert-cache МиБ, свободно VRAM, **число `reserve_mib`**; **принято/предложено драфтов за всё время и за последний запрос**, очередь, история tok/s | Приём спекулятивного декодирования, throughput/контекст; terminal-панели и алерты | В `main`: context, prefill/decode, **`expert_slots`, `expert_cache_mib`, `vram_free_mib`, `draft_accept_pct` последнего запроса**, GPU/RAM-метрики. `reserve_mib`, очередь и пожизненные итоги драфтов в Strata-парсере не найдены |
-| Windows | Основная платформа; PowerShell 5.1 + WPF | Поддержка в релизах; в README на 25.12.2026 сказано, что Windows-ветка ещё не запускалась автором | Windows 11 |
-| Зависимости | Только встроенный WPF и Windows PowerShell | Rust toolchain (или бинарник), Windows Terminal | Tauri/WebView2-приложение |
+| **PolyStrata** | настроенный `baseUrl`; публичный `/metrics` или `/v1/status`; сигнатуры процессов `strata-poly`, `server.py` | весь прежний вид: модель, tok/s и prefill, prompt/cache, эксперты, резерв, драфты, очередь, GPU/CPU/RAM, история | — |
+| **Ollama** | `/api/version` + `/api/ps`; при наличии дочернего runner — его `/slots` | версия, загруженные модели, `size_vram`, контекст, срок выгрузки, метаданные; с runner — **живые decode tok/s, PREFILL tok/s, обработанные/закэшированные токены промпта, сгенерировано, слоты, среднее и история** | `/api/ps` сам по себе не содержит tok/s или флага генерации; без дочернего runner показываются только факты daemon API. Оценки по `/slots` подписаны как оценки |
+| **llama.cpp / llama-server** | `/props` + `/slots`; процессы `llama-server`, `llama-cli`, `llama-run` | модель, контекст, занятые/total слоты, промпт/обработано/кэш, `n_decoded`; **живой decode tok/s** по приросту `n_decoded`, **PREFILL tok/s** по приросту `n_prompt_tokens_processed`, среднее, последний замер и история | без `/slots` прогресса нет; скорость не показывается, пока нет двух измерений или пока счётчик не растёт; во время чтения промпта decode остаётся `—`, а не нулём; VRAM/GPU API не отдаёт |
+| **LM Studio** | актуальный `GET /api/v1/models` (`models[].loaded_instances[]`), запасной старый `/api/v0/models` (`data[].state`). Если найден официальный `lms` CLI — дополнительно `lms ps --json` и пассивный `lms log stream --source model --filter output --stats --json` (подписчик переподключается после сбоя/перезапуска LM Studio) | всегда: загруженные модели, контекст, архитектура, квантизация, каталог. С официальным CLI: **живая фаза (`processingPrompt`/`generating`/`idle`) и очередь**, а после завершения ответа — **`tokens_per_second`, TTFT, входные/выходные/всего токенов, время ответа**, среднее и история завершённых ответов | официальный native REST не отдаёт tok/s, очередь или VRAM. Официальный CLI тоже не даёт живой поток tok/s: во время генерации показывается фаза/очередь и **прошлый завершённый замер**, явно подписанный «прошлый ответ»; после завершения он становится «последним ответом». Все числовые поля кроме `stopReason` необязательны: каждый новый ответ начинается с чистого листа, отсутствующее показывает `—`, не наследует скорость/TTFT/токены/время прошлого ответа и не дублирует историю. TTFT — официальная метрика, а не выдуманный prefill tok/s |
+| **Другие OpenAI-совместимые** (vLLM, SGLang, KoboldCpp, Jan, GPT4All, llamafile и др. из списка сигнатур) | `/v1/models`; имя семейства из процесса, если оно известно | reachable-статус, порт, число и список моделей | это инвентаризация, не богатая телеметрия: скорость, очередь и KV/VRAM через данный адаптер не читаются |
+| **ComfyUI** | `/system_stats` + `/queue`; процесс `ComfyUI/main.py` | версия, выполняемые и ожидающие задачи, устройство GPU, VRAM total/used, RAM, PyTorch/Python | токенов здесь нет; tok/s не выдумывается. Если `/queue` не ответил, статус не считается idle |
+| **Процессный резерв** | только чтение списка процессов Windows по известным именам | имя семейства, exe, PID, порт (если есть), WSS процесса, подсказка модели из `--model`/`-m` | если API не распознан — так и написано; метрики не фабрикуются |
 
-**Ниша узкая, и её нельзя честно назвать свободной.** Пересечение с `llama-monitor` (`main`, коммит `776ebe6`) большое: это тоже floating always-on-top виджет Windows для Strata/PolyStrata, и он уже показывает expert slots, expert-cache, свободную VRAM и процент принятых драфтов последнего запроса. Его адаптер написан по ответам PolyStrata 0.1.39. Но на 25.12.2026 единственный опубликованный релиз `llama-monitor` — v0.1.0 от 12.09.2026 с одним MSI, и Strata-адаптера в нём нет; поддержка PolyStrata доступна только из `main` и требует сборки.
+Внутренние временные `llama-server.exe` под `ollama.exe` не показываются как отдельные движки: их приватные endpoint'ы привязываются к Ollama для live-оценки. Если Ollama их не создал (старая версия/другой runner), остаётся честный режим «загружена, tok/s недоступен».
 
-Наш вариант — другой компромисс, а не дубликат один-в-один: **один PowerShell-скрипт и WPF, ноль установки и сборки**, русский интерфейс, пожизненные итоги принятых/предложенных драфтов вместе с процентом последнего запроса, очередь, числовой резерв VRAM, история tok/s. Но у нас **нет** цветной полосы заполнения контекста, алертов, телеметрии NVML напрямую и автоопределения сервера, как у более крупных проектов. Если нужно больше возможностей и вы готовы собирать/ставить Tauri-приложение — берите `llama-monitor` или `llm-visuals`. Наша ниша: **минималистичный zero-install оверлей на PowerShell для русскоязычных тюнеров PolyStrata/Qwen**.
+### Автопоиск
 
-Слово «резерв» в виджете означает только число `engine.reserve_mib` из ответа сервера; прогноза «когда кончится резерв» здесь нет. Поиск GitHub по `polystrata overlay` / `polystrata monitor` не выдал `llama-monitor` (он называется иначе); на него указала ручная проверка исходников и списка движков. Поиск также нашёл соседние `strata-gfx906-overlay` (аппаратный слой AMD MI50), `PolyStrataHerd` (runtime) и `tiel-polystrata` (лаунчер), но они не являются тем же самым виджетом.
+- Читаются только **loopback TCP listeners этого ПК** (`netstat -ano -p tcp`, без сканирования LAN/интернета) и ограниченный список процессов-кандидатов через CIM.
+- Кандидаты: известные порты (11434, 8188/8189, 1234, 8080, 8000/8001, 30000, 5000/5001, 7860, 1337, 8081), процессы известных семейств и явно заданные `extraEndpoints`.
+- Тип определяется по реальному ответу API, а не только по имени процесса. Незнакомый сервис на «чужом» порту не станет движком из-за совпадения номера.
+- Опрос и автопоиск идут в **отдельном фоновом runspace**. Окно, перетаскивание и сворачивание не ждут медленный или зависший HTTP-сервер.
+- Новый движок появляется в течение `discoveryIntervalMs` (по умолчанию 5 с); исчезнувший убирается. Для экзотики на нестандартном порту добавьте endpoint в `extraEndpoints`.
+- Неполный или неожиданный JSON не превращается в факт: если у llama.cpp в активном слоте нет `n_decoded`, tok/s остаётся `—`; если `/queue` ComfyUI не содержит двух ожидаемых массивов, очередь «недоступна», а не `0`/`idle`; если `/api/ps` Ollama упал при живом `/api/version`, резидентность помечается «нет данных», а не «модель не загружена».
+
+## Управление
+
+| Действие | Как |
+|---|---|
+| Выбрать движок | Совпадает с автовыбором: **активный** (generating/processing/очередь) → недавно активный (окно 30 с) → загруженный в память → стабильный порядок |
+| Переключить / закрепить | Стрелки `‹` `›` в строке под шапкой; ручной выбор остаётся закреплённым, пока движок существует |
+| Вернуть автовыбор | Нажать цветной счётчик позиции `2/3` (он же показывает подсказку); после исчезновения закреплённого движка автовыбор возвращается сам |
+| Свернуть в плашку | Кнопка `–` в шапке: детали и переключатель скрываются, ширина 312 вместо 384; правый край остаётся на месте |
+| Развернуть | Кнопка `▢` на плашке |
+| Закрыть | `✕` всегда; `Esc` — когда окно в фокусе (просто кликните по виджету; сам по себе он фокус не крадёт) |
+| Перетащить | Тянуть за шапку |
+| Прозрачность | Колесо мыши над виджетом, 35–100 % |
+| Второй экземпляр | Не откроется: именованный мьютекс с атомарной проверкой владельца |
+
+Если движков нет, окно так и говорит — «Движки · не найдено», а не показывает красное «PolyStrata нет связи» вместо всего остального. Настроенный, но недоступный PolyStrata остаётся отдельной красной плашкой, только когда других онлайн-движков нет; в счётчик работающих он не входит.
 
 ## Быстрый старт
 
-Требования: Windows 10/11, встроенный Windows PowerShell 5.1, запущенный сервер PolyStrata с HTTP API (по умолчанию `http://127.0.0.1:8080`).
+Требования: Windows 10/11 и встроенный Windows PowerShell 5.1. Node.js нужен **только для тестов**, не для работы.
 
 ```powershell
 git clone https://github.com/Koriolanus/polystrata-overlay.git
 cd polystrata-overlay
 ```
 
-1. Запустите `PolyStrata-Overlay.bat` (или `strata-overlay-launch.vbs`). Консоль не появится, виджет встанет в правом верхнем углу.
-2. Если сервер на другом адресе или требует API-ключ — скопируйте `overlay.config.example.json` в `overlay.config.json` и поправьте параметры (см. ниже).
-3. Чтобы сделать ярлык на рабочем столе, выполните один раз:
-
-```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File .\Install-Shortcut.ps1
-```
-
-Ярлык создаётся только для текущего пользователя: без администратора, без копирования файлов и без записи в реестр. `-StartMenu` положит его в «Программы», `-Destination <path.lnk>` — куда скажете.
+1. Запустите `PolyStrata-Overlay.bat` или `strata-overlay-launch.vbs` — консоль не появится, окно встанет справа вверху. Старое имя файлов сохранено для совместимости ярлыков.
+2. Нужны нестандартный порт/ручной endpoint или ключ PolyStrata — скопируйте `overlay.config.example.json` в `overlay.config.json` и поправьте (файл уже в `.gitignore`).
+3. Ярлык на рабочем столе (по желанию): `powershell -NoProfile -ExecutionPolicy Bypass -File .\Install-Shortcut.ps1` (`-StartMenu` или `-Destination <path.lnk>` тоже поддерживаются; администратор не нужен).
 
 ## Настройка
 
-Параметры можно задать в `overlay.config.json` рядом со скриптом (шаблон — `overlay.config.example.json`). Приоритет: встроенные значения → `overlay.config.json` → переменные среды → параметры командной строки. Для `configPath` переменная `POLYSTRATA_CONFIG` переопределяет значение из файла, а явный `-ConfigPath` переопределяет её.
+Приоритет: встроенные значения → `overlay.config.json` рядом со скриптом → переменные среды → параметры командной строки. Конфиг v1.0.0 читается без изменений: новые поля необязательны.
 
 | Параметр | По умолчанию | Назначение |
 |---|---|---|
-| `baseUrl` | `http://127.0.0.1:8080` | Адрес HTTP API PolyStrata. Виджет опрашивает `GET /metrics`, запасной — `GET /v1/status`. |
-| `configPath` | `""` | Путь к JSON-конфигу, с которым запущен сервер PolyStrata; из него виджет может взять `api_key`, если ключа нет в переменной среды. Относительный путь считается от папки виджета. **Сам файл в репозиторий не кладите: в нём ключ.** |
-| `intervalMs` | `1000` | Период опроса, миллисекунды; значения меньше 250 поднимаются до 250. |
-| `apiKeyEnv` | `POLYSTRATA_API_KEY` | Имя переменной среды, в которой лежит Bearer-ключ. Значение по умолчанию менять не обязательно. |
-
-Пример `overlay.config.json` для сервера с ключом:
+| `baseUrl` | `http://127.0.0.1:8080` | Адрес сервера PolyStrata |
+| `configPath` | `""` | JSON-конфиг сервера PolyStrata, откуда можно взять `api_key`, если ключа нет в env. Относительный путь — от папки виджета. Не коммитить: там ключ |
+| `intervalMs` | `1000` | Период фонового опроса, мс; минимум 250 |
+| `apiKeyEnv` | `POLYSTRATA_API_KEY` | Имя переменной среды с Bearer-ключом PolyStrata |
+| `discovery` | `true` | Автопоиск локальных движков; `false` — только `baseUrl` и `extraEndpoints` |
+| `discoveryIntervalMs` | `5000` | Период пересканирования, мс; минимум 1000 |
+| `lmsPath` | `""` | Необязательный полный путь к официальному `lms.exe` для LM Studio. Если пусто — ищется в `PATH`, `%USERPROFILE%\.lmstudio\bin\lms.exe`, `%LOCALAPPDATA%\lm-studio\bin\lms.exe`; также читается `LMSTUDIO_LMS_PATH`. REST-режим LM Studio работает и без CLI |
+| `extraEndpoints` | `[]` | Массив URL вручную добавленных API. Тип определяется по отпечатку; ключ PolyStrata сюда не отправляется |
 
 ```json
 {
   "baseUrl": "http://127.0.0.1:8080",
   "configPath": "C:\\path\\to\\polystrata\\server.json",
   "intervalMs": 1000,
-  "apiKeyEnv": "POLYSTRATA_API_KEY"
+  "apiKeyEnv": "POLYSTRATA_API_KEY",
+  "discovery": true,
+  "discoveryIntervalMs": 5000,
+  "lmsPath": "",
+  "extraEndpoints": ["http://127.0.0.1:1234"]
 }
 ```
 
-Ключ можно не указывать в конфиге виджета, а передать через переменную среды процесса:
+Переменные: `POLYSTRATA_CONFIG` переопределяет `configPath`; `POLYSTRATA_API_KEY` (или имя из `apiKeyEnv`) — ключ; `OVERLAY_EXTRA_ENDPOINTS` — дополнительные URL через `;`.
+
+### Командная строка и диагностика
 
 ```powershell
-$env:POLYSTRATA_API_KEY = "<ваш ключ>"
-.\PolyStrata-Overlay.bat
-```
+# обычный скрытый запуск с окном
+powershell -NoProfile -ExecutionPolicy Bypass -STA -File .\strata-overlay.ps1
 
-Или позволить виджету прочитать поле `api_key` из JSON-конфига PolyStrata по `configPath`. Ключ отправляется только на `baseUrl` в заголовке `Authorization: Bearer ...`, не печатается и не пишется в `overlay.log`.
-
-Переменная `POLYSTRATA_CONFIG` переопределяет `configPath` из `overlay.config.json`; явный параметр `-ConfigPath` имеет приоритет над ней.
-
-### Параметры командной строки
-
-```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File .\strata-overlay.ps1 `
-  -BaseUrl http://127.0.0.1:8080 `
-  -ConfigPath C:\path\to\strata-server.json `
-  -IntervalMs 1000
-```
-
-`-Snapshot` печатает один текстовый снимок показаний и выходит без GUI — удобно для скриптов и проверки связи:
-
-```powershell
+# текстовый снимок авто-выбранного движка без GUI
 powershell -NoProfile -ExecutionPolicy Bypass -File .\strata-overlay.ps1 -Snapshot
+
+# кто найден: kind, name, online, active, loaded, port, pid, model
+powershell -NoProfile -ExecutionPolicy Bypass -File .\strata-overlay.ps1 -List
+
+# конкретный движок / ручной endpoint / только явные endpoint'ы без автопоиска
+powershell -NoProfile -ExecutionPolicy Bypass -File .\strata-overlay.ps1 -Snapshot -Engine ollama
+powershell -NoProfile -ExecutionPolicy Bypass -File .\strata-overlay.ps1 -Snapshot -ExtraEndpoint http://127.0.0.1:1234
+powershell -NoProfile -ExecutionPolicy Bypass -File .\strata-overlay.ps1 -NoDiscovery -BaseUrl http://127.0.0.1:8080
 ```
 
-## Управление
-
-| Действие | Как |
-|---|---|
-| Перетащить | Тянуть за шапку (точка + «PolyStrata») |
-| Прозрачность | Колесо мыши над виджетом, 35–100 % |
-| Закрыть | Кнопка × или `Esc`, когда окно в фокусе |
-| Второй экземпляр | Не откроется: именованный мьютекс на сессию |
-
-## Что показывает
-
-| Строка | Данные из API |
-|---|---|
-| Шапка | Имя модели, версия движка, фактический контекст; точка/статус: `generating · answering`, `idle`, `выгружена`, `нет связи` |
-| Крупно слева | Скорость декодирования tok/s: живая при генерации, в покое — последний ответ; рядом среднее и прошлый ответ |
-| Справа | `PREFILL tok/s` — средняя скорость чтения промпта |
-| График | История tok/s за последние 60 отсчётов (`history.tok_s`) |
-| промпт / генерация | Токены промпта, попадание в кэш (сколько и %), сгенерировано / максимум, время |
-| эксперты | Сколько экспертов держится в VRAM, размер expert-cache (МиБ), свободно VRAM (МиБ), резерв (МиБ) |
-| драфты | Принято/предложено за всё время (%), % последнего запроса, очередь |
-| GPU | Загрузка %, температура °C, мощность Вт, занято/всего VRAM ГиБ |
-| CPU / RAM / аптайм | Загрузка CPU %, RAM занято/всего ГиБ, время работы сервера |
-| итого | Число запросов, всего выдано токенов, всего входных токенов |
-
-### Как это устроено
-
-- `strata-overlay.ps1` — обычный WPF-виджет под Windows PowerShell 5.1. Он раз в `intervalMs` делает HTTP GET к `GET /metrics` и `GET /v1/status`; первого обычно достаточно.
-- Движок, PID и внутренние структуры процесса не читаются. Если в новой или старой версии сервера нет поля или эндпоинта, виджет не падает, а показывает `—`. Если `api_key` нужен, а его нет, сервер вернёт 401, и виджет покажет «нет связи»; при наличии ключа он повторяет запрос с ним.
-- При перезапуске движка (например, смена режима fast/deep) виджет пережидает недоступность (красная точка, «нет связи») и сам возвращается к данным.
-- Правки движка и сервера не требуются. Виджет работает с публичным HTTP API и не заменяет веб-монитор `/api-monitor`.
+`-Engine` ищет подстроку в `kind`, `id` или имени. `-Snapshot` с `-Engine polystrata` и прежние ключи `Online`, `Speed`, `Pre`, `HistoryCount` совместимы с v1 для сценариев PolyStrata. `-Snapshot` делает один опрос, поэтому вычисляемый по дельте tok/s у llama.cpp/Ollama в нём появится только в живом окне после второго замера — это нормально и честно.
 
 ## Безопасность и приватность
 
-- Единственные сетевые запросы — GET на `baseUrl/metrics` и `baseUrl/v1/status`. Никакой телеметрии, автообновлений и обращений к сторонним сайтам нет.
-- По умолчанию `baseUrl` — loopback `127.0.0.1`; наружу ничего не уходит. Если указать удалённый `http://`-адрес, Bearer-ключ пойдёт по сети открытым текстом — используйте доверенную сеть, VPN или HTTPS-прокси.
-- `overlay.config.json` и `overlay.log` добавлены в `.gitignore`. В `overlay.log` пишутся только ошибки обновления/загрузки XAML, без ключей и промптов.
-- В репозитории нет ключей, путей конкретного пользователя и конфигов сервера; пример конфига обезличен.
+- Автопоиск **только читает**: TCP-таблицу, сведения о процессах Windows и публичные GET-эндпоинты. Он не запускает, не останавливает, не перезапускает и не настраивает движки. В внешнюю сеть запросы не уходят; автопоиск не сканирует LAN. Явно добавленный `extraEndpoints` с удалённым URL — намеренное действие пользователя.
+- Ключ PolyStrata берётся из env или `configPath`, не печатается и не пишется в `overlay.log`. Он отправляется **только на настроенный `baseUrl`** и не отправляется на автообнаруженные или дополнительные endpoint'ы.
+- Перед использованием ключа монитор проверяет, что endpoint отвечает как PolyStrata: публичным `/v1/status` или `/metrics` либо одной пробой с ключом после HTTP 401/403 только на настроенный адрес. Если сервис на этом порту отвечает как обычный не-PolyStrata API, ключ ему не отправляется, а плашка остаётся красной. При пропаже связи доверие сбрасывается до следующей проверки.
+- Промпты и сгенерированный текст не читаются и не логируются: из `/slots` берутся только числовые счётчики; содержимое ответов других API не сохраняется. В лог пишутся только ошибки обновления/загрузки XAML/фонового цикла.
+- Необязательный официальный `lms log stream --stats --json` по контракту LM Studio выдаёт строки, содержащие и текст ответа. Монитор читает поток только в памяти, немедленно отбрасывает текст и сохраняет исключительно числовые поля `tokensPerSecond`, `timeToFirstTokenSec`, количества токенов и времени; наружу, в лог или в UI сгенерированный текст не попадает.
+- `overlay.config.json`, `overlay.log`, локальные пути и ключи не входят в репозиторий. В `overlay.log` не попадают заголовки, URL с токенами или командные строки процессов.
+
+## Чем это отличается от существующего
+
+Проверка prior art 25.12.2026 (подробный разбор с закреплёнными коммитами и исходниками сохранён в рабочих артефактах проекта; чужой код не копировался):
+
+| | **PolyStrata Overlay v2** | [DingoOz/llm-visuals](https://github.com/DingoOz/llm-visuals) | [aleksandrreva-eng/llama-monitor](https://github.com/aleksandrreva-eng/llama-monitor) |
+|---|---|---|---|
+| Зрелость / лицензия | молодой проект, MIT | активный, ~252★, MIT; main `661fdab` | молодой, 0★ на момент проверки, MIT; main `776ebe6`, релиз v0.1.0 |
+| Форма | прозрачный always-on-top **WPF-виджет**, zero-install PowerShell 5.1 | терминальный Rust/ratatui | Tauri/WebView2-виджет Windows 11, MSI |
+| Охват | PolyStrata, Ollama, llama.cpp, LM Studio native, generic OpenAI API, ComfyUI; процессный резерв | широкий LLM-набор: llama.cpp, Ollama (включая дочерний `/slots`), vLLM, SGLang, Strata и др.; **ComfyUI нет** | пять ручных профилей: llama.cpp, vLLM, Ollama, Strata, generic OpenAI; LAN-скан вручную; ComfyUI нет |
+| Автоподхват | loopback-слушатели + процессы + API-отпечатки; активность, автовыбор, ручной пин | процесс/argv-скан, затем HTTP-отпечатки; ручной rescan | автопоиск только в настройках, опрашивается один выбранный профиль |
+| Наше преимущество | Windows zero-install, один компактный оконный виджет и для LLM-серверов, и для ComfyUI; сворачивание в плашку; ручное переключение | — | — |
+| Чего у нас нет | богатых vLLM/SGLang Prometheus-панелей, GPU через NVML, алертов, экспорта | — | — |
+
+Мы берём идеи, а не код: у `llm-visuals` подсмотрели полезный принцип «сначала процесс/argv, затем HTTP-отпечатки» и использование дочернего `/slots` Ollama; у `llama-monitor` — сам факт, что такие виджеты уже бывают. Свой вклад — интеграция LLM и ComfyUI в одном zero-install WPF-окне, фоновая телеметрия без заморозки UI, безопасная проверка ключа, честные `—`/пояснения там, где API движка ничего не сообщает. Подробное сравнение v1 остаётся в истории git.
 
 ## Проверка
 
-В каталоге `tests/` есть дымовой тест без GUI: `tests/mock-server.mjs` поднимает локальный фейковый PolyStrata с обязательной авторизацией, а `tests/smoke.ps1` запускает `strata-overlay.ps1 -Snapshot` под Windows PowerShell 5.1 и сверяет показатели.
-
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\smoke.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\run-tests.ps1
 ```
 
-Для самого теста нужен Node.js в `PATH`; для работы виджета — нет. Тест не заменяет визуальную проверку окна: он проверяет разбор API, форматирование и путь с ключом.
+Набор под Windows PowerShell 5.1 (Node.js нужен только тестам, все серверы — локальные моки на 127.0.0.1):
+
+- `tests/unit.ps1` — 236 проверок: разбор TCP-таблицы, классификация процессов, выбор/пин/окончание недавней активности, форматирование всех адаптеров, честные заглушки, дельта decode tok/s и prefill tok/s по независимым счётчикам, сброс/пропуск счётчиков, неизвестная резидентность Ollama и неполная очередь ComfyUI, фазы/TTFT/токены/история официального LM Studio CLI, ответы с отсутствующим `tokensPerSecond` или минимальным набором `{stopReason}` без наследования любых старых per-answer полей и без дубля истории, отсутствие текста ответа в состоянии, мьютекс, отказы HTTP.
+- `tests/universal.ps1` — 131 проверка: реальные HTTP-пути адаптеров на моках, PolyStrata с Bearer-ключом, Ollama без runner, с runner `/slots` и с упавшим `/api/ps`, ComfyUI busy/idle/incomplete queue, llama.cpp два последовательных замера decode и отдельный замер prefill, пропавший `n_decoded`, LM Studio v1/v0 и пассивные stats, generic OpenAI, битый JSON, висящий endpoint, неизвестные формы ответов, изоляция ключа, фоновый runspace.
+- `tests/smoke.ps1` — исходный регрессионный smoke PolyStrata v1 (7 ключевых полей).
+- `tests/ui-smoke.ps1` — скрытый off-screen WPF-прогон без ввода с рабочего стола: рендер, сворачивание 384→312, восстановление без дрейфа правого края, `‹`/`›` и пин, возврат автовыбора кликом по позиции, закрытие `✕` и `Esc`.
+
+Тесты не заменяют живую проверку на каждой версии каждого движка: адаптеры написаны по публичным схемам и fixture-мокам; неизвестные формы ответов игнорируются, а не приводят к ложному «generated/loaded».
+
+Живая проверка LM Studio 25.12.2026: официальный `llmster 0.1.6-1` (CLI commit `8099d2a`, бандл llama.cpp 2.89.0), модель `qwen/qwen3-0.6b`, изолированный `HOME`. Официальный `lms ps --json` во время запроса показал `generating → idle`; официальный пассивный `lms log stream --stats --json` отдал для завершённого ответа `tokensPerSecond ≈ 261.7`, `timeToFirstTokenSec ≈ 0.052`, 32 входных / 380 выходных / 412 всего токенов; тот же ответ API содержал `tokens_per_second ≈ 265.7`, TTFT ≈ 0.123 с. Фоновый poller виджета получил эти числа через официальный CLI и отрисовал `последний ответ · 380 ток.`, `TTFT`, `tok/s` без доступа к скрытому токену дочернего runner.
+
+Там же проверено восстановление: принудительно завершённый `lms.exe log stream` был автоматически перезапущен через ~1.2 с (`reconnects=1`), после чего новый ответ снова дал `tokensPerSecond ≈ 262.8`, TTFT ≈ 0.015 с, 380 токенов. Без `lmsPath`/CLI остаётся REST-вид с моделями и контекстом.
 
 ## Ограничения
 
-- Только Windows: интерфейс построен на WPF/PowerShell 5.1. На Linux/macOS не работает; там смотрите `llm-visuals`.
-- Интерфейс на русском языке.
-- Один сервер и один профиль в одном окне; это не мультисерверный дашборд.
-- Значения GPU/CPU/RAM — те, что отдаёт сервер в `/metrics`; виджет не опрашивает NVML/драйвер сам. Если сервер не прислал поле, будет `—`.
-- Проверено на PolyStrata с `strata-poly.exe` (poly.13), модель Qwen4-35B-A3B Unbound IQ4_XS, Windows PowerShell 5.1/10/11. На других форках и версиях API гарантий нет: отсутствующие поля деградируют до `—`.
-- Проект не является официальным продуктом PolyStrata; название и ссылка на оригинальный [репозиторий PolyStrata](https://github.com/simplexai-labs/PolyStrata) использованы для указания совместимости.
+- Только Windows; интерфейс русский. На Linux/macOS смотрите `llm-visuals`.
+- Универсальность практическая, не магическая: известные семейства и API-формы + ручной `extraEndpoints`. Экзотический движок с незнакомым именем процесса на случайном порту сам не определится, пока вы не укажете его URL и он не ответит одним из поддержанных API.
+- Нет универсального tok/s или свободной VRAM: каждый адаптер показывает только то, что реально отдаёт движок. Ollama без дочернего runner и LM Studio без официального CLI не дают скорости; даже с CLI LM Studio отдаёт tok/s только завершённого ответа. ComfyUI оперирует очередью и памятью устройства.
+- vLLM/SGLang сейчас определяются как OpenAI-совместимые и показывают инвентарь моделей, но не разбирают их Prometheus-метрики. LM Studio native с обязательным Bearer-токеном не поддерживается (открытый локальный REST — да).
+- Значения процессов в резервном режиме обновляются при пересканировании, а не каждую секунду.
+- Проверено на Windows PowerShell 5.1.28000/WPF и Windows 10/11-совместимом коде; Node.js в рантайме не нужен. Проект не официальный продукт PolyStrata; название и ссылка на оригинальный репозиторий указывают совместимость.
 
 ## Лицензия
 
-[MIT](LICENSE). Используйте, меняйте и распространяйте; пожалуйста, сохраняйте файл лицензии.
+[MIT](LICENSE). Используйте, меняйте и распространяйте; сохраняйте файл лицензии.
 
 ---
 
 ### English summary
 
-**PolyStrata Overlay** is a compact, translucent, always-on-top Windows desktop widget for the local [PolyStrata](https://github.com/simplexai-labs/PolyStrata) inference server. It is a single Windows PowerShell 5.1/WPF script with no third-party runtime dependencies: it polls the public JSON API (`GET /metrics`, fallback `GET /v1/status`) and renders decode/prefill tokens per second, prompt-cache reuse, VRAM expert-cache occupancy, reserved VRAM, draft acceptance, queue and hardware stats. It is deliberately narrow: a zero-install overlay for PolyStrata's MoE/turbo internals on 8 GB cards, not a multi-engine dashboard. Configure via an untracked `overlay.config.json`; keep API keys in the `POLYSTRATA_API_KEY` environment variable or let it read `api_key` from the server's own JSON config. MIT licensed. See `tests/smoke.ps1` for a headless mock-server smoke test.
+**PolyStrata Overlay v2** is a compact, translucent, always-on-top Windows desktop widget that auto-discovers local AI engines. One self-contained Windows PowerShell 5.1/WPF script; no browser, installer or third-party runtime. It keeps the full PolyStrata metrics view and adds Ollama (residency; live decode and prefill estimates when its private llama-server child exposes `/slots`), llama.cpp (`/props` + `/slots`, independent two-poll decode and prefill deltas), ComfyUI (`/system_stats` + `/queue`), LM Studio native v1 with v0 fallback and optional official `lms` CLI enrichment (live phase/queue; passive completed-request tok/s, TTFT and token counts, clearly labelled as last/previous answer, never fabricated as live), generic OpenAI-compatible `/v1/models` inventory, and a read-only process-only fallback. A background runspace performs all blocking I/O; the optional official LM Studio log subscriber keeps only numeric stats in memory and never renders or logs generated text. Auto-selection chooses active, then recently active, then loaded, then stable order; arrows pin a manual choice and the position chip returns to auto. `–` collapses to a thin status strip, `▢` restores, `✕`/`Esc` close, wheel changes opacity. Discovery is loopback-only; no engine control; the PolyStrata key is sent only to the configured URL and only after a Poly-compatible response/challenge. MIT licensed. Tests: `powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\run-tests.ps1` (Node.js only for local fixture servers).
