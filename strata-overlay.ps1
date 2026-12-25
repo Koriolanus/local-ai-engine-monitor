@@ -1,4 +1,5 @@
 ﻿# strata-overlay.ps1 — universal compact always-on-top translucent local AI engine monitor.
+# v2.1.1: adaptive wrapped details, fresh-only vLLM/SGLang rates, current Ollama runner telemetry.
 # v2.1.0: discovers local engines via loopback API signatures and read-only process inspection,
 # keeps the rich PolyStrata view and adds Ollama, llama.cpp, ComfyUI, LM Studio/OpenAI-compatible
 # adapters plus a process-only fallback. No engine internals are changed or controlled.
@@ -156,7 +157,7 @@ function Invoke-HttpResponse([string]$url, [int]$timeoutMs = 1200, [string]$apiK
     $req.Accept = "application/json"
     $req.Proxy = [System.Net.GlobalProxySelection]::GetEmptyWebProxy()
     $req.KeepAlive = $false
-    $req.UserAgent = "EngineOverlay/2.1"
+    $req.UserAgent = "EngineOverlay/2.1.1"
     if ($apiKey) { $req.Headers.Add("Authorization", "Bearer " + $apiKey) }
     $resp = $req.GetResponse()
     $result.Status = [int]$resp.StatusCode
@@ -942,6 +943,12 @@ function Get-OllamaSnapshot($desc) {
       if ($null -eq $slot) { continue }
       $processing = [bool](Get-Field $slot "is_processing")
       $next = Get-Field $slot "next_token"
+      # Ollama 0.34's bundled runner returns next_token as a one-element array,
+      # while standalone llama.cpp returns an object. Unwrap the list explicitly.
+      if ($next -is [System.Collections.IList] -and $next -isnot [string]) {
+        $nextItems = @($next)
+        if ($nextItems.Count -gt 0) { $next = $nextItems[0] } else { $next = $null }
+      }
       $prompt = Get-Field $slot "n_prompt_tokens"; $proc = Get-Field $slot "n_prompt_tokens_processed"; $c = Get-Field $slot "n_prompt_tokens_cache"
       $decoded = Get-Field $next "n_decoded"
       $childSlots += @{ Id = Get-Field $slot "id"; Processing = $processing; Prompt = $prompt; Processed = $proc; Cache = $c; Decoded = $decoded; HasNext = [bool](Get-Field $next "has_next_token"); Remain = Get-Field $next "n_remain" }
@@ -1724,14 +1731,16 @@ function Format-OllamaView($snap) {
     foreach ($m in $models) { if ($null -ne $m.Vram) { try { $totalVram += [double]$m.Vram } catch { } } }
     $first = $models[0]
     $meta = @($first.Family, $first.Params, $first.Quant) | Where-Object { $_ }
+    $activeLabel = [string]$first.Name
+    if ($snap.Active -and $count -gt 1) { $activeLabel = "активный runner · имя модели не сопоставлено" }
     if ($useTps) {
       $v.MainValue = FmtN $snap.MainTps "0.0"; $v.MainUnit = "tok/s"
       if ($snap.Live) {
         if ($null -ne $snap.MeanTps) { $v.Aux1 = "среднее " + (FmtN $snap.MeanTps "0.0") } else { $v.Aux1 = "живая оценка" }
-        $v.Aux2 = [string]$first.Name
+        $v.Aux2 = $activeLabel
       } else {
         if ($null -ne $snap.MainTps) { $v.Aux1 = "последний замер" } else { $v.Aux1 = "ожидание первого замера" }
-        if ($null -ne $snap.MeanTps) { $v.Aux2 = "среднее " + (FmtN $snap.MeanTps "0.0") } else { $v.Aux2 = [string]$first.Name }
+        if ($null -ne $snap.MeanTps) { $v.Aux2 = "среднее " + (FmtN $snap.MeanTps "0.0") } else { $v.Aux2 = $activeLabel }
       }
     } else {
       if ($totalVram -gt 0) { $v.MainValue = FmtN ([double]$totalVram / $script:GB) "0.0" } else { $v.MainValue = "—" }
@@ -1770,6 +1779,9 @@ function Format-OllamaView($snap) {
     $v.MainValue = "0"; $v.MainUnit = "в памяти"; $v.Aux1 = "модель не загружена"; $v.Aux2 = "ожидание запроса"
     $v.RightLabel = "МОДЕЛЕЙ"; $v.RightValue = "0"
     $rows += New-Detail "Ollama отвечает, но модель сейчас не загружена." "text"
+  }
+  if ($snap.Active -and $count -gt 1) {
+    $rows += New-Detail "Загружено несколько моделей: tok/s считается по активным слотам; API не сообщает, какая именно модель генерирует." "muted"
   }
   $rows += New-Rule
   if ($residencyUnknown) { $src = "источник: Ollama /api/version · /api/ps недоступен" }
@@ -2689,8 +2701,10 @@ function Set-Details($details) {
       $tb.Text = [string]$d.Text
       $tb.FontSize = 11
       $tb.Foreground = Get-ToneBrush ([string]$d.Tone)
-      $tb.TextTrimming = [System.Windows.TextTrimming]::CharacterEllipsis
-      $tb.TextWrapping = [System.Windows.TextWrapping]::NoWrap
+      # Details are the explanatory bottom panel. Never clip them mid-word:
+      # wrap at word boundaries and let the window's SizeToContent="Height" grow.
+      $tb.TextTrimming = [System.Windows.TextTrimming]::None
+      $tb.TextWrapping = [System.Windows.TextWrapping]::Wrap
       $tb.Margin = New-Object System.Windows.Thickness(0, 2, 0, 0)
       $tb.ToolTip = [string]$d.Text
       [void]$script:Ui.Details.Children.Add($tb)
@@ -2874,6 +2888,40 @@ if ($UiSelfTest) {
           $report.render = @{ width = $w; height = $h; path = [string]$env:OVERLAY_UI_TEST_PNG }
         } catch { $report.renderError = $_.Exception.Message }
       }
+      # --- adaptive bottom panel: wrapped text must grow the auto-height window ---
+      $script:Win.UpdateLayout()
+      $report.initialHeight = [double]$script:Win.ActualHeight
+      $makeWrapProbe = {
+        param([string]$detail)
+        $pv = New-View
+        $pv.Name = "Проверка текста"; $pv.Kind = "probe"; $pv.EngineId = "probe|wrap"; $pv.State = "PASS"; $pv.StateTone = "green"; $pv.Dot = "green"
+        $pv.Sub = "перенос нижней панели"; $pv.MainValue = "123.4"; $pv.MainTone = "green"; $pv.MainUnit = "tok/s"; $pv.Aux1 = "проверка"; $pv.Aux2 = ""
+        $pv.RightLabel = "PREFILL"; $pv.RightValue = "—"; $pv.Position = "1/1"; $pv.Count = 1
+        $pv.Details = @((New-Detail $detail "text"))
+        return $pv
+      }
+      $shortDetail = "Короткая строка нижней панели."
+      $longDetail = "Монитор продолжает опрос и вернётся к данным, когда сервер поднимется. " + "Монитор продолжает опрос и вернётся к данным, когда сервер поднимется. " + "Монитор продолжает опрос и вернётся к данным, когда сервер поднимется. " + "Монитор продолжает опрос и вернётся к данным, когда сервер поднимется."
+      Apply-View (& $makeWrapProbe $shortDetail)
+      $script:Win.UpdateLayout()
+      $shortBox = @($script:Ui.Details.Children | Where-Object { $_ -is [System.Windows.Controls.TextBlock] })[0]
+      $report.wrapShortHeight = [double]$script:Win.ActualHeight
+      $report.wrapShortTextHeight = [double]$shortBox.ActualHeight
+      Apply-View (& $makeWrapProbe $longDetail)
+      $script:Win.UpdateLayout()
+      $longBox = @($script:Ui.Details.Children | Where-Object { $_ -is [System.Windows.Controls.TextBlock] })[0]
+      $report.wrapLongHeight = [double]$script:Win.ActualHeight
+      $report.wrapLongTextHeight = [double]$longBox.ActualHeight
+      $report.wrapLongTextWidth = [double]$longBox.ActualWidth
+      $report.wrapAvailableWidth = [double]$script:Ui.Details.ActualWidth
+      $report.wrapLineGrowth = [math]::Round($report.wrapLongTextHeight - $report.wrapShortTextHeight, 2)
+      $report.wrapWindowGrowth = [math]::Round($report.wrapLongHeight - $report.wrapShortHeight, 2)
+      $report.wrapPropsOk = ($longBox.TextWrapping.ToString() -eq "Wrap" -and $longBox.TextTrimming.ToString() -eq "None" -and $longBox.Text -eq $longDetail -and $longBox.ActualHeight -gt 0)
+      $report.wrapWidthOk = ($longBox.ActualWidth -le ($script:Ui.Details.ActualWidth + 0.5) -and $longBox.ActualWidth -gt 100)
+      Apply-View $script:UiTestSample
+      $script:Win.UpdateLayout()
+      $report.wrapRestoredHeight = [double]$script:Win.ActualHeight
+      $report.wrapRestoredOk = ([math]::Abs($report.wrapRestoredHeight - $report.initialHeight) -lt 0.6)
       $rightBefore = [double]$script:Win.Left + [double]$script:Win.Width
       $script:Ui.CollapseBtn.RaiseEvent((New-Object System.Windows.RoutedEventArgs([System.Windows.Controls.Button]::ClickEvent)))
       $script:Win.UpdateLayout()

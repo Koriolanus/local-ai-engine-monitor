@@ -155,6 +155,14 @@ Assert-Eq $v.State 'generating' "Ollama runner active state"; Assert-Eq $v.Dot '
 $ot = DetailText $v
 Assert-Match $ot 'runner /slots' "Ollama runner source disclosed"
 Assert-Match $ot 'оценка по /slots дочернего llama-server' "Ollama tps derivation disclosed"
+$omulti = $o.Clone()
+$omulti.Models = @(
+  @{ Name = 'qwen3-embedding:0.6b'; Vram = 2370652077; Context = 4096; Family = 'qwen3'; Params = '595.78M'; Quant = 'Q8_0' },
+  @{ Name = 'reasoncritic-7b:latest'; Vram = 6295713218; Context = 16384; Family = 'qwen3'; Params = '8.2B'; Quant = 'Q4_K_M' }
+)
+$vm = Format-OllamaView $omulti
+Assert-True ($vm.State -eq 'generating' -and $vm.MainValue -eq '42.5' -and $vm.Aux1 -eq 'среднее 41.0' -and $vm.Aux2 -eq 'активный runner · имя модели не сопоставлено') "Ollama multi-model live rate never attributes activity to the first resident model"
+Assert-Match (DetailText $vm) 'Загружено несколько моделей: tok/s считается по активным слотам; API не сообщает, какая именно модель генерирует\.' "Ollama multi-model attribution limit is explicitly disclosed"
 $o.Active = $false; $o.Models = @(); $o.Loaded = $false; $o.SupportsTps = $false; $o.RunnerObserved = $false; $o.MainTps = $null
 $v = Format-OllamaView $o
 Assert-Eq $v.State 'idle' "Ollama empty resident list is idle"; Assert-Eq $v.MainValue '0' "Ollama zero loaded"; Assert-Eq $v.Dot 'slate' "Ollama idle dot"

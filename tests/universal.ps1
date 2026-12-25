@@ -117,6 +117,8 @@ try {
   [void](Start-Mock $mockFile "vllm-owner-conflict" $conflictPort)
   $ps503Port = Get-FreePort; $ps503Url = "http://127.0.0.1:" + $ps503Port
   [void](Start-Mock $mockFile "ollama-ps503" $ps503Port)
+  $v034Port = Get-FreePort; $v034Url = "http://127.0.0.1:" + $v034Port
+  [void](Start-Mock $mockFile "ollama-runner-v034" $v034Port)
   $badQueuePort = Get-FreePort; $badQueueUrl = "http://127.0.0.1:" + $badQueuePort
   [void](Start-Mock $mockFile "comfy-badqueue" $badQueuePort)
   $polyPort = Get-FreePort; $polyUrl = "http://127.0.0.1:" + $polyPort
@@ -326,6 +328,19 @@ try {
   $v = Format-OllamaView $o2
   Assert-True ($v.State -eq "generating" -and $v.MainUnit -eq "tok/s") "Ollama view switches to measured live rates when runner observed"
   Assert-Contains (($v.Details | Where-Object { -not $_.Rule } | ForEach-Object { $_.Text }) -join "`n") "runner /slots" "Ollama view names runner source"
+  # Official Ollama 0.34.2 runner wraps next_token in a one-element array.
+  $v034Desc = @{ Id = "ollama|" + $v034Url; Kind = "ollama"; Name = "Ollama"; Url = $v034Url; Port = $v034Port; Pid = 0; EndpointDisplay = ("127.0.0.1:" + $v034Port); Configured = $false; ChildUrls = @($v034Url) }
+  $sw.Restart()
+  $n1 = Get-OllamaSnapshot $v034Desc; $nt1 = $sw.Elapsed.TotalSeconds
+  Start-Sleep -Milliseconds 260
+  $n2 = Get-OllamaSnapshot $v034Desc; $nt2 = $sw.Elapsed.TotalSeconds
+  Assert-True ($n1.RunnerObserved -and $n1.Active -and $n1.Models.Count -eq 1 -and $n1.Models[0].Name -eq "reasoncritic-7b:latest") "Ollama 0.34 official runner/daemon shapes parsed"
+  Assert-True ($null -ne $n1.DecodeTotal -and [double]$n1.DecodeTotal -ge 115 -and [double]$n2.DecodeTotal -gt [double]$n1.DecodeTotal) "Ollama 0.34 next_token array unwrapped: decode counter is real, not null/zero"
+  Assert-True ($n1.PromptProcessed -eq 26 -and $n1.PromptTokens -eq 286 -and $n1.SlotsKnown) "Ollama runner prompt counters parsed from official snapshot"
+  $nrate = $null; $nrate = Update-LlamaRate $n1 $nrate $nt1; $nrate = Update-LlamaRate $n2 $nrate $nt2
+  Assert-True ($null -ne $n2.LiveTps -and [double]$n2.LiveTps -gt 0 -and $n2.Live -and [math]::Abs([double]$n2.MainTps - [double]$n2.LiveTps) -lt 0.001) "Ollama 0.34 wrapped slot counter produces live tok/s"
+  $nv2 = Format-OllamaView $n2
+  Assert-True ($nv2.State -eq "generating" -and $nv2.MainUnit -eq "tok/s" -and $nv2.MainValue -ne "—" -and $nv2.Aux2 -eq "reasoncritic-7b:latest") "Ollama 0.34 live rate reaches formatted view for single resident model"
   $noDecDesc = @{ Id = "llamacpp|" + $noDecodedUrl; Kind = "llamacpp"; Name = "llama.cpp"; Url = $noDecodedUrl; Port = $noDecodedPort; Pid = 0; EndpointDisplay = ("127.0.0.1:" + $noDecodedPort); Configured = $false; ChildUrls = @() }
   $sw.Restart()
   $n1 = Get-LlamaSnapshot $noDecDesc; $nt1 = $sw.Elapsed.TotalSeconds
