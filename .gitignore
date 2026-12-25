@@ -1,0 +1,9 @@
+# Local per-machine settings (may contain private paths; never commit them)
+overlay.config.json
+
+# Runtime diagnostics
+overlay.log
+
+# Test/build leftovers
+tests/.tmp/
+*.lnk
