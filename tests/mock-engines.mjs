@@ -8,6 +8,8 @@ const GB = 1024 ** 3;
 let authSeen = false;
 let slotsCalls = 0;
 let prefillCalls = 0;
+let vllmMetricCalls = 0;
+let sglangLoadCalls = 0;
 
 const ollamaPs = {
   models: [{
@@ -61,6 +63,10 @@ const server = http.createServer((req, res) => {
     res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8' });
     res.end(JSON.stringify(body));
   };
+  const text = (code, body) => {
+    res.writeHead(code, { 'Content-Type': 'text/plain; charset=utf-8' });
+    res.end(body);
+  };
   if (mode === 'badjson') {
     res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
     return res.end('{ definitely not JSON');
@@ -100,6 +106,65 @@ const server = http.createServer((req, res) => {
   if (mode === 'ollama-ps503') {
     if (path === '/api/version') return json(200, { version: '0.34.2-mock' });
     if (path === '/api/ps') return json(503, { error: 'temporarily unavailable' });
+  }
+  if (mode === 'vllm-decode' || mode === 'vllm-prefill') {
+    if (path === '/v1/models') return json(200, { object: 'list', data: [{ id: 'Qwen/Qwen3-0.6B-Mock', object: 'model', created: 1798231000, owned_by: 'vllm', root: 'Qwen/Qwen3-0.6B-Mock', parent: null, max_model_len: 4096 }] });
+    if (path === '/version') return json(200, { version: '0.11.0-mock' });
+    if (path === '/metrics') {
+      vllmMetricCalls++;
+      const decode = mode === 'vllm-decode';
+      const running = 1;
+      const waiting = 2;
+      const generated = decode ? 1000 + vllmMetricCalls * 256 : 1000;
+      const prompt = decode ? 2048 : 2048 + vllmMetricCalls * 512;
+      const cached = decode ? 512 : 0;
+      const ttftCount = 3 + (vllmMetricCalls - 1);
+      const ttftSum = 0.6 + (vllmMetricCalls - 1) * 0.15;
+      const lines = [
+        '# HELP vllm:num_requests_running Number of requests currently running.',
+        '# TYPE vllm:num_requests_running gauge',
+        `vllm:num_requests_running{engine="0",model_name="Qwen/Qwen3-0.6B-Mock"} ${running}.0`,
+        '# HELP vllm:num_requests_waiting Number of requests waiting.',
+        '# TYPE vllm:num_requests_waiting gauge',
+        `vllm:num_requests_waiting{engine="0",model_name="Qwen/Qwen3-0.6B-Mock"} ${waiting}.0`,
+        '# TYPE vllm:generation_tokens_total counter',
+        `vllm:generation_tokens_total{engine="0",model_name="Qwen/Qwen3-0.6B-Mock"} ${generated}.0`,
+        '# TYPE vllm:prompt_tokens_total counter',
+        `vllm:prompt_tokens_total{engine="0",model_name="Qwen/Qwen3-0.6B-Mock"} ${prompt}.0`,
+        '# TYPE vllm:prompt_tokens_cached_total counter',
+        `vllm:prompt_tokens_cached_total{engine="0",model_name="Qwen/Qwen3-0.6B-Mock"} ${cached}.0`,
+        '# TYPE vllm:kv_cache_usage_perc gauge',
+        'vllm:kv_cache_usage_perc{engine="0",model_name="Qwen/Qwen3-0.6B-Mock"} 0.42',
+        '# TYPE vllm:time_to_first_token_seconds histogram',
+        `vllm:time_to_first_token_seconds_bucket{engine="0",le="+Inf"} ${ttftCount}.0`,
+        `vllm:time_to_first_token_seconds_sum{engine="0",model_name="Qwen/Qwen3-0.6B-Mock"} ${ttftSum}`,
+        `vllm:time_to_first_token_seconds_count{engine="0",model_name="Qwen/Qwen3-0.6B-Mock"} ${ttftCount}.0`
+      ];
+      return text(200, lines.join('\n') + '\n');
+    }
+  }
+  if (mode === 'sglang-decode' || mode === 'sglang-prefill') {
+    if (path === '/v1/models') return json(200, { object: 'list', data: [{ id: 'Qwen/Qwen3-0.6B-SGLang-Mock', object: 'model', created: 1798231000, owned_by: 'sglang', max_model_len: 8192 }] });
+    if (path === '/server_info') return json(200, { model_path: 'Qwen/Qwen3-0.6B-SGLang-Mock', context_length: 8192, version: '0.5.6-mock' });
+    if (path === '/v1/loads') {
+      sglangLoadCalls++;
+      const decode = mode === 'sglang-decode';
+      const prefill = 3000 + (decode ? 0 : sglangLoadCalls * 700);
+      const generated = 1000 + (decode ? sglangLoadCalls * 250 : 0);
+      return json(200, {
+        timestamp: '2026-12-26T00:00:00+00:00', version: '0.5.6-mock', accelerator: 'NVIDIA GeForce RTX 3070', num_accelerators: 1, process_start_time: 1798231000,
+        loads: [{
+          dp_rank: 0, num_running_reqs: 1, num_waiting_reqs: 2, num_used_tokens: 9000, num_total_tokens: 12000, max_total_num_tokens: 24000,
+          token_usage: 0.375, gen_throughput: decode ? 222.2 : 0.0, cache_hit_rate: 0.35, total_prefill_uncached_tokens: prefill,
+          total_prefill_busy_us: prefill * 2, decode_moments: decode || prefill === 3000 ? [10, 0, 0, 0, 0, generated] : [10, 0, 0, 0, 0, 1000],
+          memory: { weight_gb: 1.25, kv_cache_gb: 2.5, graph_gb: 0.1, token_capacity: 24000 }
+        }]
+      });
+    }
+  }
+  if (mode === 'vllm-owner-conflict') {
+    if (path === '/v1/models') return json(200, { object: 'list', data: [{ id: 'some-model', object: 'model', owned_by: 'someone-else', max_model_len: 4096 }] });
+    if (path === '/metrics') return text(200, '# TYPE vllm:num_requests_running gauge\nvllm:num_requests_running{engine="0"} 1.0\n# TYPE vllm:generation_tokens_total counter\nvllm:generation_tokens_total{engine="0"} 100.0\n');
   }
   if (mode === 'lmstudio-v1') {
     if (path === '/api/v1/models') return json(200, lmStudioV1);

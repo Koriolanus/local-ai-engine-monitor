@@ -105,6 +105,16 @@ try {
   [void](Start-Mock $mockFile "llama-no-decoded" $noDecodedPort)
   $prefillPort = Get-FreePort; $prefillUrl = "http://127.0.0.1:" + $prefillPort
   [void](Start-Mock $mockFile "llama-prefill" $prefillPort)
+  $vllmDecodePort = Get-FreePort; $vllmDecodeUrl = "http://127.0.0.1:" + $vllmDecodePort
+  [void](Start-Mock $mockFile "vllm-decode" $vllmDecodePort)
+  $vllmPrefillPort = Get-FreePort; $vllmPrefillUrl = "http://127.0.0.1:" + $vllmPrefillPort
+  [void](Start-Mock $mockFile "vllm-prefill" $vllmPrefillPort)
+  $sglDecodePort = Get-FreePort; $sglDecodeUrl = "http://127.0.0.1:" + $sglDecodePort
+  [void](Start-Mock $mockFile "sglang-decode" $sglDecodePort)
+  $sglPrefillPort = Get-FreePort; $sglPrefillUrl = "http://127.0.0.1:" + $sglPrefillPort
+  [void](Start-Mock $mockFile "sglang-prefill" $sglPrefillPort)
+  $conflictPort = Get-FreePort; $conflictUrl = "http://127.0.0.1:" + $conflictPort
+  [void](Start-Mock $mockFile "vllm-owner-conflict" $conflictPort)
   $ps503Port = Get-FreePort; $ps503Url = "http://127.0.0.1:" + $ps503Port
   [void](Start-Mock $mockFile "ollama-ps503" $ps503Port)
   $badQueuePort = Get-FreePort; $badQueueUrl = "http://127.0.0.1:" + $badQueuePort
@@ -209,6 +219,47 @@ try {
   Assert-Contains $out "mock/qwen3-8b" "generic first model"
   Assert-Contains $out "mock/embed-small" "generic second model listed"
   Assert-Contains $out "скорость, очередь и VRAM через этот API не передаются" "generic API limits disclosed"
+
+  # --- vLLM official Prometheus runtime adapter --------------------------------
+  $out = Run-Overlay @("-Snapshot", "-NoDiscovery", "-BaseUrl", $deadUrl, "-ExtraEndpoint", $vllmDecodeUrl)
+  Assert-Contains $out "Engine = vLLM" "vLLM recognized by official Prometheus namespace, not just port"
+  Assert-Contains $out "Kind = openai" "vLLM runtime flavor uses OpenAI-compatible transport"
+  Assert-Contains $out "Sub = Qwen/Qwen3-0.6B-Mock · v0.11.0-mock" "vLLM model and version"
+  Assert-Contains $out "State = generating" "vLLM running requests are active"
+  Assert-Contains $out "Speed = —" "vLLM single poll does not invent decode rate"
+  Assert-Contains $out "MainUnit = tok/s" "vLLM hero is decode tok/s"
+  Assert-Contains $out "RightLabel = PREFILL" "vLLM right panel is prefill"
+  Assert-Contains $out "RightValue = —" "vLLM single poll has no prefill delta"
+  Assert-Contains $out "очередь: выполняется 1 · ожидает 2" "vLLM running and waiting gauges"
+  Assert-Contains $out "KV-кэш vLLM: 42.0% занято" "vLLM KV cache occupancy"
+  Assert-Contains $out "TTFT в среднем за всё время:" "vLLM cumulative TTFT histogram average available on first poll"
+  Assert-Contains $out "vLLM /metrics + /v1/models" "vLLM telemetry sources disclosed"
+  Assert-Contains $out "VRAM карты API не отдаёт" "vLLM KV occupancy not mislabeled as whole-card VRAM"
+
+  # --- SGLang official /v1/loads runtime adapter --------------------------------
+  $out = Run-Overlay @("-Snapshot", "-NoDiscovery", "-BaseUrl", $deadUrl, "-ExtraEndpoint", $sglDecodeUrl)
+  Assert-Contains $out "Engine = SGLang" "SGLang recognized via official /server_info + /v1/models"
+  Assert-Contains $out "Kind = openai" "SGLang runtime flavor uses OpenAI-compatible transport"
+  Assert-Contains $out "Sub = Qwen/Qwen3-0.6B-SGLang-Mock · v0.5.6-mock · NVIDIA GeForce RTX 3070" "SGLang model, version and accelerator"
+  Assert-Contains $out "State = generating" "SGLang running requests are active"
+  Assert-Contains $out "Speed = 222.2" "SGLang official gen_throughput available immediately without delta"
+  Assert-Contains $out "Aux1 = gen_throughput движка" "SGLang direct throughput labelled as engine metric"
+  Assert-NotContains $out "живая оценка" "SGLang single poll does not claim a measured delta history"
+  Assert-Contains $out "MainUnit = tok/s" "SGLang hero is decode tok/s"
+  Assert-Contains $out "RightLabel = PREFILL" "SGLang right panel is prefill"
+  Assert-Contains $out "RightValue = —" "SGLang single poll has no prefill delta"
+  Assert-Contains $out "очередь: выполняется 1 · ожидает 2" "SGLang running and waiting requests aggregated over DP ranks"
+  Assert-Contains $out "KV-кэш SGLang: 37.5% · 9 000 / 24 000 ток." "SGLang KV occupancy from used/capacity tokens"
+  Assert-Contains $out "память модели (по данным движка): веса 1.25 ГБ · KV-пул 2.50 ГБ" "SGLang reported memory categories with engine units"
+  Assert-Contains $out "попаданий в кэш (макс. по DP): 35.0%" "SGLang prefix cache hit rate labelled max across DP ranks"
+  Assert-Contains $out "накопительно: декодировано 1 250 ток. · prefill без кэша 3 000 ток." "SGLang cumulative decode and uncached prefill counters"
+  Assert-Contains $out "SGLang /v1/loads?include=all + /v1/models" "SGLang telemetry endpoint disclosed"
+  $out = Run-Overlay @("-Snapshot", "-NoDiscovery", "-BaseUrl", $deadUrl, "-ExtraEndpoint", $conflictUrl)
+  Assert-Contains $out "Engine = OpenAI API" "metrics namespace alone does not claim vLLM identity without matching owner"
+  Assert-Contains $out "MainUnit = моделей в API" "conflicting vLLM telemetry stays on honest inventory view"
+  Assert-Contains $out "не подтверждает owned_by=vllm — телеметрия не подключена" "identity conflict diagnostic shown to owner"
+  Assert-NotContains $out "KV-кэш vLLM" "conflicting metrics are not cross-wired into runtime dashboard"
+  Assert-NotContains $out "State = generating" "conflicting metrics do not fabricate engine activity"
 
   # --- Malformed JSON and dead configured PolyStrata do not crash or block ------
   $out = Run-Overlay @("-Snapshot", "-NoDiscovery", "-BaseUrl", $deadUrl, "-ExtraEndpoint", $badUrl)
@@ -317,6 +368,60 @@ try {
   Assert-True ($null -eq $pf2.MainTps -and -not $pf2.Live) "llama.cpp stable zero decode counter during prefill never shown as live zero tok/s"
   $pv = Format-LlamaView $pf2 $null
   Assert-True ($pv.State -eq "generating" -and $pv.MainValue -eq "—" -and $pv.RightLabel -eq "PREFILL" -and $pv.RightValue -match 'tok/s$') "llama.cpp view shows measured prefill while decode awaits real progress"
+  $vllmDesc = @{ Id = "openai|" + $vllmDecodeUrl; Kind = "openai"; Name = "vLLM"; Url = $vllmDecodeUrl; Port = $vllmDecodePort; Pid = 0; EndpointDisplay = ("127.0.0.1:" + $vllmDecodePort); Configured = $false; ChildUrls = @() }
+  $sw.Restart()
+  $vd1 = Get-OpenAiSnapshot $vllmDesc; $vdt1 = $sw.Elapsed.TotalSeconds
+  Start-Sleep -Milliseconds 260
+  $vd2 = Get-OpenAiSnapshot $vllmDesc; $vdt2 = $sw.Elapsed.TotalSeconds
+  Assert-True ($vd1.Online -and $vd1.EngineFlavor -eq "vllm" -and $vd1.VllmRunning -eq 1 -and $vd1.VllmWaiting -eq 2) "vLLM official metrics parsed from HTTP"
+  Assert-True ([math]::Abs([double]$vd1.KvCachePerc - 42.0) -lt 0.001 -and $null -ne $vd1.TtftMeanSec -and [double]$vd1.TtftMeanSec -gt 0 -and [double]$vd1.TtftMeanSec -lt 0.21) "vLLM KV fraction and lifetime TTFT mean normalized"
+  Assert-True ($null -ne $vd1.PromptCachedTotal -and $vd1.PromptProcessed -eq ([double]$vd1.PromptTokensTotal - [double]$vd1.PromptCachedTotal)) "vLLM prefill counter excludes cached prompt tokens"
+  Assert-True ([double]$vd2.DecodeTotal -gt [double]$vd1.DecodeTotal) "vLLM generation counter advances between polls"
+  $vdr = $null; $vdr = Update-LlamaRate $vd1 $vdr $vdt1; $vdr = Update-LlamaRate $vd2 $vdr $vdt2
+  Assert-True ($vd2.Live -and $null -ne $vd2.LiveTps -and [double]$vd2.LiveTps -gt 0) ("vLLM real aggregate decode delta yields positive tok/s, got " + $vd2.LiveTps)
+  Assert-True ($null -ne $vd2.TtftWindowMeanSec -and [math]::Abs([double]$vd2.TtftWindowMeanSec - 0.15) -lt 0.0001) "vLLM TTFT window mean derived from histogram sum/count deltas"
+  Assert-True ($null -eq $vd2.PrefillTps -and $null -ne $vd2.MainTps) "vLLM steady prompt counter does not fabricate prefill while decoding"
+  $vv = Format-OpenAiView $vd2 @([double]$vd2.MainTps)
+  Assert-True ($vv.State -eq "generating" -and $vv.MainUnit -eq "tok/s" -and $vv.MainValue -ne "—" -and $vv.RightLabel -eq "PREFILL" -and $vv.RightValue -eq "—") "vLLM live decode view without invented prefill"
+  $vpDesc = @{ Id = "openai|" + $vllmPrefillUrl; Kind = "openai"; Name = "vLLM"; Url = $vllmPrefillUrl; Port = $vllmPrefillPort; Pid = 0; EndpointDisplay = ("127.0.0.1:" + $vllmPrefillPort); Configured = $false; ChildUrls = @() }
+  $sw.Restart()
+  $vp1 = Get-OpenAiSnapshot $vpDesc; $vpt1 = $sw.Elapsed.TotalSeconds
+  Start-Sleep -Milliseconds 260
+  $vp2 = Get-OpenAiSnapshot $vpDesc; $vpt2 = $sw.Elapsed.TotalSeconds
+  Assert-True ($null -ne $vp2.PromptTokensTotal -and [double]$vp2.PromptTokensTotal -gt [double]$vp1.PromptTokensTotal) "vLLM prompt counter advances during prefill fixture"
+  $vpr = $null; $vpr = Update-LlamaRate $vp1 $vpr $vpt1; $vpr = Update-LlamaRate $vp2 $vpr $vpt2
+  Assert-True ($vp2.PrefillLive -and $null -ne $vp2.PrefillTps -and [double]$vp2.PrefillTps -gt 0) ("vLLM real uncached prefill delta yields positive tok/s, got " + $vp2.PrefillTps)
+  Assert-True ($null -eq $vp2.MainTps -and -not $vp2.Live) "vLLM steady generation counter during prefill never shown as live zero decode"
+  $vpv = Format-OpenAiView $vp2 $null
+  Assert-True ($vpv.State -eq "generating" -and $vpv.MainValue -eq "—" -and $vpv.RightValue -match 'tok/s$') "vLLM view shows measured prefill while decode awaits real progress"
+  $sglDesc = @{ Id = "openai|" + $sglDecodeUrl; Kind = "openai"; Name = "SGLang"; Url = $sglDecodeUrl; Port = $sglDecodePort; Pid = 0; EndpointDisplay = ("127.0.0.1:" + $sglDecodePort); Configured = $false; ChildUrls = @() }
+  $sw.Restart()
+  $sd1 = Get-OpenAiSnapshot $sglDesc; $sdt1 = $sw.Elapsed.TotalSeconds
+  Start-Sleep -Milliseconds 260
+  $sd2 = Get-OpenAiSnapshot $sglDesc; $sdt2 = $sw.Elapsed.TotalSeconds
+  Assert-True ($sd1.Online -and $sd1.EngineFlavor -eq "sglang" -and $sd1.SglangRunning -eq 1 -and $sd1.SglangWaiting -eq 2) "SGLang /v1/loads parsed from official HTTP endpoint"
+  Assert-True ([math]::Abs([double]$sd1.KvCachePerc - 37.5) -lt 0.001 -and $sd1.SglangMemoryWeightGB -eq 1.25 -and $sd1.SglangMemoryKvGB -eq 2.5) "SGLang KV occupancy and memory breakdown normalized"
+  Assert-True ($sd1.SglangReportedTps -eq 222.2 -and [math]::Abs([double]$sd1.SglangCacheHitPerc - 35.0) -lt 0.001) "SGLang official gen_throughput and cache hit rate mapped"
+  Assert-True ([double]$sd2.DecodeTotal -gt [double]$sd1.DecodeTotal) "SGLang decode_moments cumulative token counter advances"
+  $sdr = $null; $sdr = Update-LlamaRate $sd1 $sdr $sdt1; $sdr = Update-LlamaRate $sd2 $sdr $sdt2
+  Assert-True ($sd2.Live -and $null -ne $sd2.LiveTps -and [double]$sd2.LiveTps -gt 0) ("SGLang real cumulative decode delta yields positive tok/s, got " + $sd2.LiveTps)
+  Assert-True ($null -eq $sd2.PrefillTps -and $null -ne $sd2.MainTps) "SGLang steady prefill counter does not fabricate prefill during decode"
+  $sv = Format-OpenAiView $sd2 @([double]$sd2.MainTps)
+  Assert-True ($sv.State -eq "generating" -and $sv.MainValue -ne "—" -and $sv.MainUnit -eq "tok/s" -and $sv.RightValue -eq "—") "SGLang live decode view without invented prefill"
+  $sgRaw = Get-OpenAiSnapshot $sglDesc
+  $sgv = Format-OpenAiView $sgRaw $null
+  Assert-True ($sgv.MainValue -eq "222.2" -and $sgv.Aux1 -eq "gen_throughput движка") "SGLang view uses official gen_throughput before any delta is available"
+  $spDesc = @{ Id = "openai|" + $sglPrefillUrl; Kind = "openai"; Name = "SGLang"; Url = $sglPrefillUrl; Port = $sglPrefillPort; Pid = 0; EndpointDisplay = ("127.0.0.1:" + $sglPrefillPort); Configured = $false; ChildUrls = @() }
+  $sw.Restart()
+  $sp1 = Get-OpenAiSnapshot $spDesc; $spt1 = $sw.Elapsed.TotalSeconds
+  Start-Sleep -Milliseconds 260
+  $sp2 = Get-OpenAiSnapshot $spDesc; $spt2 = $sw.Elapsed.TotalSeconds
+  Assert-True ($null -ne $sp2.PromptProcessed -and [double]$sp2.PromptProcessed -gt [double]$sp1.PromptProcessed) "SGLang total prefill uncached counter advances"
+  $spr = $null; $spr = Update-LlamaRate $sp1 $spr $spt1; $spr = Update-LlamaRate $sp2 $spr $spt2
+  Assert-True ($sp2.PrefillLive -and $null -ne $sp2.PrefillTps -and [double]$sp2.PrefillTps -gt 0) ("SGLang real prefill delta yields positive tok/s, got " + $sp2.PrefillTps)
+  Assert-True ($null -eq $sp2.MainTps -and -not $sp2.Live) "SGLang zero gen_throughput during prefill never shown as live zero decode"
+  $spv = Format-OpenAiView $sp2 $null
+  Assert-True ($spv.State -eq "generating" -and $spv.MainValue -eq "—" -and $spv.RightValue -match 'tok/s$') "SGLang view shows measured prefill while decode awaits real progress"
 
   # --- A genuinely slow endpoint is bounded; background runspace produces batches --
   $sw = [Diagnostics.Stopwatch]::StartNew()

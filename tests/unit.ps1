@@ -35,6 +35,27 @@ Assert-Eq (Get-Field ([pscustomobject]@{ x = "yes" }) "x") "yes" "Get-Field PSCu
 Assert-Eq (Get-Field $null "x") $null "Get-Field null"
 Assert-Eq (Get-ShortModelName 'C:\models\Qwen3-8B-Q4_K_M.gguf') 'Qwen3-8B-Q4_K_M' "model basename"
 Assert-Eq (Get-ShortModelName 'C:\blobs\sha256-06507c7b42688469c4e7298b0a1e16deff06') 'sha256-06507c7b4268…' "blob shortened"
+$prom = @'
+# HELP vllm:num_requests_running Number currently running.
+# TYPE vllm:num_requests_running gauge
+vllm:num_requests_running{engine="0",model_name="a,b"} 2.0
+vllm:num_requests_running{engine="1",model_name="c"} 1.0
+vllm:kv_cache_usage_perc{engine="0"} 0.42
+vllm:kv_cache_usage_perc{engine="1"} 0.77
+vllm:generation_tokens_total{engine="0"} 1.2e+03
+vllm:time_to_first_token_seconds_sum{engine="0"} 1.5 1798231000000
+vllm:time_to_first_token_seconds_count{engine="0"} 5
+vllm:not_a_number{engine="0"} NaN
+sglang:realtime_tokens_total{mode="decode"} 42
+'@
+$pm = ConvertFrom-PrometheusText $prom
+Assert-Near (Get-PromSum $pm 'vllm:num_requests_running') 3.0 0.001 "Prometheus parser sums gauge labels"
+Assert-Near (Get-PromMax $pm 'vllm:kv_cache_usage_perc') 0.77 0.001 "Prometheus parser keeps max gauge across labels"
+Assert-Near (Get-PromSum $pm 'vllm:generation_tokens_total') 1200.0 0.001 "Prometheus parser reads scientific notation"
+Assert-Near (Get-PromSum $pm 'vllm:time_to_first_token_seconds_sum') 1.5 0.001 "Prometheus parser reads histogram sum with timestamp"
+Assert-Near (Get-PromSum $pm 'vllm:time_to_first_token_seconds_count') 5.0 0.001 "Prometheus parser reads histogram count"
+Assert-Eq (Get-PromSum $pm 'vllm:not_a_number') $null "Prometheus parser ignores NaN"
+Assert-Eq (Get-PromSum $pm 'missing:metric') $null "Prometheus missing metric is unknown, not zero"
 $net = @(
   '  TCP    127.0.0.1:11434     0.0.0.0:0              LISTENING       39720',
   '  TCP    0.0.0.0:8189        0.0.0.0:0              LISTENING       76688',
@@ -243,10 +264,15 @@ $llamaSnap = @{
 $v = Format-LlamaView $llamaSnap @(25.0, 24.0)
 Assert-Eq $v.Name 'llama.cpp' "llama view name"; Assert-Eq $v.State 'generating' "llama view state"; Assert-Eq $v.MainValue '25.0' "llama view speed"; Assert-Eq $v.RightLabel 'PREFILL' "llama right panel is prefill"; Assert-Eq $v.RightValue '—' "llama prefill dash until measured"
 $llamaSnap.PrefillTps = 412.4
+$llamaSnap.PrefillLive = $true
 $v = Format-LlamaView $llamaSnap @(25.0, 24.0)
 Assert-Eq $v.RightValue '412 tok/s' "llama measured prefill shown like PolyStrata"
 $llamaSnap.PrefillTps = $null
 Assert-Eq @($v.Hist).Count 2 "llama spark gets measured history only"
+$llamaSnap.PrefillTps = 412.4; $llamaSnap.PrefillLive = $false
+$v = Format-LlamaView $llamaSnap @(25.0, 24.0)
+Assert-Eq $v.RightValue '—' "llama frozen processed-token counter does not keep stale prefill in the live panel"
+$llamaSnap.PrefillTps = $null; $llamaSnap.PrefillLive = $false
 $lt = DetailText $v
 Assert-Match $lt 'контекст 8 192 ток\. · слотов 2 · занято 1' "llama context/slots"
 Assert-Match $lt 'промпт 512 ток\. · обработано 512 · кэш 256' "llama prompt progress"
@@ -333,6 +359,142 @@ Assert-True ($v.MainValue -eq '—' -and $v.RightValue -eq '—' -and $v.Aux1 -e
 $st = DetailText $v
 Assert-Match $st 'последний ответ: официальный CLI не передал числовые метрики' "LM minimal event explains absent numeric metrics"
 Assert-True ($st -notmatch 'TTFT 0\.1|100 ток\.|110 ток\.|за 1\.00 с|111\.1 tok/s · 100') "LM minimal event shows none of prior answer TTFT, tokens or time"
+$vllm = @{
+  Id = 'openai|http://127.0.0.1:8000'; Kind = 'openai'; Name = 'vLLM'; EngineFlavor = 'vllm'; Online = $true; Active = $true; Loaded = $true; Busy = 1102.0; SupportsTps = $true
+  Models = @(@{ Id = 'Qwen/Qwen3-0.6B-Mock'; Ctx = 4096 }); Version = '0.11.0-mock'; EndpointDisplay = '127.0.0.1:8000'; Pid = 1234
+  VllmRunning = 1.0; VllmWaiting = 2.0; DecodeTotal = 3560.0; PromptTokensTotal = 2048.0; PromptCachedTotal = 512.0; PromptIncludesCache = $false
+  KvCachePerc = 42.0; TtftMeanSec = 0.2; MainTps = 128.0; Live = $true; MeanTps = 120.0; PrefillTps = 256.0; PrefillLive = $true
+}
+$v = Format-View $vllm 1 1 $false @(128.0, 120.0)
+Assert-True ($v.Name -eq 'vLLM' -and $v.Kind -eq 'openai' -and $v.State -eq 'generating' -and $v.Dot -eq 'green') "vLLM runtime view identity and active state"
+Assert-True ($v.MainValue -eq '128.0' -and $v.MainUnit -eq 'tok/s' -and $v.Aux1 -eq 'среднее 120.0' -and $v.RightLabel -eq 'PREFILL' -and $v.RightValue -eq '256 tok/s') "vLLM runtime hero decode/prefill"
+Assert-Eq @($v.Hist).Count 2 "vLLM runtime history"
+$vt = DetailText $v
+Assert-Match $vt 'очередь: выполняется 1 · ожидает 2' "vLLM running and waiting requests"
+Assert-Match $vt 'KV-кэш vLLM: 42\.0% занято' "vLLM KV cache occupancy, not mislabeled VRAM"
+Assert-Match $vt 'счётчики: выдано 3 560 ток\. · промпт 2 048 ток\. · из кэша 512 ток\.' "vLLM cumulative counters"
+Assert-Match $vt 'TTFT в среднем за всё время: 0\.200 с' "vLLM cumulative TTFT histogram mean before any fresh delta"
+Assert-Match $vt 'vLLM /metrics \+ /v1/models' "vLLM telemetry source disclosed"
+Assert-Match $vt 'оценки по свежему приросту aggregate-счётчиков; пауза счётчика не ноль и не старая скорость; VRAM карты API не отдаёт' "vLLM aggregate rate limits disclosed"
+$vllm.Live = $false; $vllm.Active = $false; $vllm.MainTps = 128.0; $vllm.LastTps = 128.0; $vllm.MeanTps = 120.0; $vllm.PrefillTps = 256.0; $vllm.PrefillLive = $false; $vllm.VllmRunning = 0.0; $vllm.VllmWaiting = 0.0; $vllm.PromptCachedTotal = $null; $vllm.PromptIncludesCache = $true; $vllm.TtftMeanSec = $null; $vllm.KvCachePerc = $null
+$v = Format-OpenAiView $vllm @(128.0, 127.0)
+Assert-True ($v.State -eq 'idle' -and $v.MainValue -eq '—' -and $v.Aux1 -eq 'ожидание запроса' -and $v.Aux2 -eq '' -and $v.RightValue -eq '—' -and $null -eq $v.Hist) "vLLM idle hides retained last decode, prefill and history instead of presenting them as current"
+Assert-Match (DetailText $v) 'prefill включает кэшированные токены' "vLLM missing cached counter is disclosed"
+$vllm.EngineFlavor = ''; $vllm.Version = ''
+$v = Format-OpenAiView $vllm $null
+Assert-True ($v.MainUnit -eq 'моделей в API' -and $v.RightLabel -eq 'ПОРТ') "OpenAI-compatible inventory fallback remains when runtime flavor disappears"
+$sgl = @{
+  Id = 'openai|http://127.0.0.1:30000'; Kind = 'openai'; Name = 'SGLang'; EngineFlavor = 'sglang'; Online = $true; Active = $true; Loaded = $true; Busy = 1102.0; SupportsTps = $true
+  Model = 'Qwen/Qwen3-0.6B-SGLang-Mock'; Version = '0.5.6-mock'; SglangAccelerator = 'NVIDIA GeForce RTX 3070'; EndpointDisplay = '127.0.0.1:30000'; Pid = 4321
+  SglangRunning = 1.0; SglangWaiting = 2.0; KvCachePerc = 37.5; SglangTokensUsed = 9000.0; SglangTokensCapacity = 24000.0
+  SglangMemoryWeightGB = 1.25; SglangMemoryKvGB = 2.5; SglangCacheHitPerc = 35.0; SglangReportedTps = 222.2
+  DecodeTotal = 1500.0; PromptProcessed = 3700.0; MainTps = 250.0; Live = $true; MeanTps = 240.0; PrefillTps = 350.0; PrefillLive = $true
+}
+$v = Format-View $sgl 1 1 $false @(240.0, 250.0)
+Assert-True ($v.Name -eq 'SGLang' -and $v.Kind -eq 'openai' -and $v.State -eq 'generating' -and $v.Dot -eq 'green') "SGLang runtime view identity and active state"
+Assert-True ($v.MainValue -eq '250.0' -and $v.MainUnit -eq 'tok/s' -and $v.Aux1 -eq 'среднее 240.0' -and $v.RightLabel -eq 'PREFILL' -and $v.RightValue -eq '350 tok/s') "SGLang cumulative-delta hero decode/prefill"
+Assert-Eq @($v.Hist).Count 2 "SGLang runtime history"
+$sgt = DetailText $v
+Assert-Match $sgt 'очередь: выполняется 1 · ожидает 2' "SGLang running/waiting reqs"
+Assert-Match $sgt 'KV-кэш SGLang: 37\.5% · 9 000 / 24 000 ток\.' "SGLang KV token occupancy"
+Assert-Match $sgt 'память модели \(по данным движка\): веса 1\.25 ГБ · KV-пул 2\.50 ГБ' "SGLang reported memory categories with engine units"
+Assert-Match $sgt 'попаданий в кэш \(макс\. по DP\): 35\.0%' "SGLang max cache hit rate across DP ranks labelled honestly"
+Assert-Match $sgt 'накопительно: декодировано 1 500 ток\. · prefill без кэша 3 700 ток\.' "SGLang cumulative counters"
+Assert-Match $sgt 'SGLang /v1/loads\?include=all \+ /v1/models' "SGLang official endpoint disclosed"
+Assert-Match $sgt 'KV-память — по данным движка' "SGLang memory semantics disclosed"
+$sgl.Live = $false; $sgl.PrefillLive = $false; $sgl.PrefillTps = 350.0; $sgl.SglangReportedTps = 0.0
+$v = Format-OpenAiView $sgl @(240.0, 250.0)
+Assert-True ($v.State -eq 'generating' -and $v.MainValue -eq '—' -and $v.Aux1 -eq 'ожидание свежего замера' -and $v.Aux2 -eq '' -and $v.RightValue -eq '—') "SGLang active poll with flat counters hides retained decode/prefill instead of showing stale values"
+$sgl.MainTps = $null; $sgl.Live = $false; $sgl.MeanTps = $null; $sgl.PrefillTps = $null; $sgl.DecodeTotal = $null; $sgl.PromptProcessed = $null; $sgl.SglangReportedTps = 222.2
+$v = Format-OpenAiView $sgl $null
+Assert-True ($v.MainValue -eq '222.2' -and $v.MainUnit -eq 'tok/s' -and $v.Aux1 -eq 'gen_throughput движка' -and $v.RightValue -eq '—') "SGLang official gen_throughput fallback without cumulative decode counter"
+Assert-Eq $v.Aux2 'без истории до decode_moments[5]' "SGLang direct throughput does not claim history it lacks"
+$sgl.Active = $false; $sgl.SglangRunning = 0.0; $sgl.SglangReportedTps = 0.0
+$v = Format-OpenAiView $sgl $null
+Assert-True ($v.State -eq 'idle' -and $v.MainValue -eq '—' -and $v.Aux1 -eq 'ожидание запроса' -and $v.RightValue -eq '—') "SGLang idle never fabricates rates from zero reported throughput"
+$script:Histories = @{}; $script:LmHistorySeq = @{}; $script:LastActive = @{}; $script:LlamaStates = @{}; $script:ManualId = ''
+function MakeVllmRaw([double]$generated) {
+  return @{ Id = 'openai|http://127.0.0.1:8000'; Kind = 'openai'; Name = 'vLLM'; EngineFlavor = 'vllm'; CumulativeCounters = $true; Online = $true; Active = $true; Loaded = $true; Busy = 1100.0; SupportsTps = $true; Models = @(@{ Id = 'mock-model' }); EndpointDisplay = '127.0.0.1:8000'; VllmRunning = 1.0; VllmWaiting = 0.0; DecodeTotal = $generated; PromptTokensTotal = 64.0; PromptProcessed = 64.0; PromptIncludesCache = $false; MainTps = $null; Live = $false; LiveTps = $null; MeanTps = $null; LastTps = $null }
+}
+$rk = 'openai|http://127.0.0.1:8000'
+$null = Resolve-MonitorState @((MakeVllmRaw 100.0)) 100.0
+Assert-True (-not $script:Histories.ContainsKey($rk)) "vLLM first active poll establishes counter baseline without history"
+$null = Resolve-MonitorState @((MakeVllmRaw 150.0)) 101.0
+Assert-True ($script:Histories.ContainsKey($rk) -and @($script:Histories[$rk]).Count -eq 1 -and [math]::Abs([double]$script:Histories[$rk][0] - 50.0) -lt 0.001) "vLLM aggregate decode delta reaches 50 tok/s and history through UI state"
+$null = Resolve-MonitorState @((MakeVllmRaw 200.0)) 102.0
+Assert-True (@($script:Histories[$rk]).Count -eq 2 -and [math]::Abs([double]$script:Histories[$rk][1] - 50.0) -lt 0.001 -and [math]::Abs([double]$script:LlamaStates[$rk].LastTps - 50.0) -lt 0.001) "vLLM second delta updates mean/history once"
+$tw1 = MakeVllmRaw 100.0; $tw1.TtftSum = 1.0; $tw1.TtftCount = 10.0; $twState = $null
+$twState = Update-LlamaRate $tw1 $twState 1.0
+Assert-Eq $tw1.TtftWindowMeanSec $null "vLLM TTFT first snapshot establishes histogram baseline"
+$tw2 = MakeVllmRaw 100.0; $tw2.TtftSum = 1.3; $tw2.TtftCount = 12.0; $tw2.TtftMeanSec = (1.3 / 12.0)
+$twState = Update-LlamaRate $tw2 $twState 2.0
+Assert-Near $tw2.TtftWindowMeanSec 0.15 0.0001 "vLLM TTFT window mean uses sum/count deltas for new first-token observations"
+$tw2v = Format-OpenAiView $tw2 $null
+Assert-Match (DetailText $tw2v) 'TTFT по histogram \(первый токен в окне опроса\): 0\.150 с' "vLLM fresh TTFT window is explicitly scoped to the observation window"
+Assert-True ((DetailText $tw2v) -notmatch 'TTFT в среднем за всё время') "vLLM fresh window is not mislabelled as a lifetime average"
+$tw3 = MakeVllmRaw 100.0; $tw3.TtftSum = 1.3; $tw3.TtftCount = 12.0; $tw3.TtftMeanSec = (1.3 / 12.0)
+$twState = Update-LlamaRate $tw3 $twState 3.0
+Assert-Eq $tw3.TtftWindowMeanSec $null "vLLM flat TTFT histogram exports no stale window mean"
+$tw3v = Format-OpenAiView $tw3 $null
+Assert-Match (DetailText $tw3v) 'TTFT в среднем за всё время: 0\.108 с' "vLLM after a flat poll falls back to the current labelled lifetime histogram mean"
+Assert-True ((DetailText $tw3v) -notmatch 'TTFT по histogram|TTFT в среднем: 0\.150') "vLLM flat poll does not present the previous window as current"
+$tw4 = MakeVllmRaw 100.0; $tw4.TtftSum = 0.8; $tw4.TtftCount = 9.0; $tw4.TtftMeanSec = (0.8 / 9.0)
+$twState = Update-LlamaRate $tw4 $twState 4.0
+Assert-Eq $tw4.TtftWindowMeanSec $null "vLLM TTFT counter reset exports no negative or previous-window mean"
+$tw4v = Format-OpenAiView $tw4 $null
+Assert-Match (DetailText $tw4v) 'TTFT в среднем за всё время: 0\.089 с' "vLLM TTFT reset shows only the new current lifetime histogram mean"
+Assert-True ((DetailText $tw4v) -notmatch '0\.150 с') "vLLM TTFT reset never leaks the pre-reset window mean"
+$tw5 = MakeVllmRaw 100.0; $tw5.TtftSum = 1.1; $tw5.TtftCount = 12.0; $tw5.TtftMeanSec = (1.1 / 12.0)
+$twState = Update-LlamaRate $tw5 $twState 5.0
+Assert-Near $tw5.TtftWindowMeanSec 0.1 0.0001 "vLLM TTFT after reset measures only the fresh post-reset sum/count delta"
+$ci = MakeVllmRaw 100.0; $ci.Active = $false; $ci.VllmRunning = 0.0; $ci.PromptProcessed = 50.0; $ci.PromptTokensTotal = 50.0
+$ciState = $null; $ciState = Update-LlamaRate $ci $ciState 10.0
+Assert-True (-not $ci.Live -and $null -eq $ci.MainTps -and $null -eq $ci.PrefillTps) "vLLM idle cumulative snapshot records baselines without showing rates"
+$ci = MakeVllmRaw 120.0; $ci.PromptProcessed = 80.0; $ci.PromptTokensTotal = 80.0
+$ciState = Update-LlamaRate $ci $ciState 11.0
+Assert-True ($ci.Live -and [math]::Abs([double]$ci.MainTps - 20.0) -lt 0.001 -and [math]::Abs([double]$ci.PrefillTps - 30.0) -lt 0.001) "vLLM cumulative counters span idle-to-active transition to measure first decode and prefill"
+$script:Histories = @{}; $script:LmHistorySeq = @{}; $script:LastActive = @{}; $script:LlamaStates = @{}; $script:ManualId = ''
+$cadence = @(0.0, 0.0, 0.0, 15.0, 15.0, 15.0, 30.0); $cViews = @()
+for ($i = 0; $i -lt $cadence.Count; $i++) {
+  $crow = MakeVllmRaw ([double]$cadence[$i]); $crow.PromptProcessed = 0.0
+  $crow.EngineFlavor = 'sglang'; $crow.Name = 'SGLang'; $crow.CumulativePeriodicCounters = $true
+  $cstate = Resolve-MonitorState @($crow) ([double](10 + $i))
+  $cViews += $cstate.View
+}
+Assert-True ($cViews[0].MainValue -eq '—' -and $cViews[1].MainValue -eq '—' -and $cViews[2].MainValue -eq '—') "SGLang-style repeated cumulative decode snapshots are not shown as zero or live before change"
+Assert-True ($cViews[3].MainValue -eq '5.0' -and $cViews[3].Aux1 -eq 'среднее 5.0') "periodic cumulative counter jump 0-to-15 over three seconds displays 5.0 tok/s, not 15.0"
+Assert-True ($cViews[4].MainValue -eq '—' -and $cViews[5].MainValue -eq '—' -and $cViews[4].Aux1 -eq 'ожидание свежего замера') "flat polls between periodic SGLang snapshots show no stale live rate"
+Assert-True ($cViews[6].MainValue -eq '5.0' -and $cViews[6].Aux1 -eq 'среднее 5.0' -and [math]::Abs([double]$script:LlamaStates[$rk].LastTps - 5.0) -lt 0.001) "second periodic jump keeps mean at 5.0 rather than biased 15.0"
+Assert-True (@($script:Histories[$rk]).Count -eq 2 -and [math]::Abs([double]$script:Histories[$rk][0] - 5.0) -lt 0.001 -and [math]::Abs([double]$script:Histories[$rk][1] - 5.0) -lt 0.001 -and @($cViews[6].Hist).Count -eq 2) "periodic SGLang publication history records 5.0 tok/s samples only on real positive deltas"
+$script:Histories = @{}; $script:LmHistorySeq = @{}; $script:LastActive = @{}; $script:LlamaStates = @{}; $script:ManualId = ''
+$firstJump = @(@{ At = 9.0; Total = 0.0; Active = $false }, @{ At = 10.0; Total = 15.0; Active = $true }, @{ At = 11.0; Total = 15.0; Active = $true }, @{ At = 12.0; Total = 15.0; Active = $true }, @{ At = 13.0; Total = 30.0; Active = $true })
+$jViews = @(); $jEarlyOk = $true
+foreach ($pt in $firstJump) {
+  $jraw = MakeVllmRaw ([double]$pt.Total); $jraw.PromptProcessed = 0.0
+  $jraw.EngineFlavor = 'sglang'; $jraw.Name = 'SGLang'; $jraw.CumulativePeriodicCounters = $true; $jraw.Active = [bool]$pt.Active
+  if (-not $pt.Active) { $jraw.VllmRunning = 0.0 }
+  $jViews += (Resolve-MonitorState @($jraw) ([double]$pt.At)).View
+  if ([double]$pt.At -lt 13.0 -and $script:Histories.ContainsKey($rk)) { $jEarlyOk = $false }
+}
+Assert-True ($jViews[0].MainValue -eq '—' -and $jViews[1].MainValue -eq '—' -and $jViews[2].MainValue -eq '—' -and $jViews[3].MainValue -eq '—' -and $jEarlyOk) "SGLang first changed snapshot after idle is baseline only, never a biased first speed or history sample"
+Assert-True ($jViews[4].MainValue -eq '5.0' -and $jViews[4].Aux1 -eq 'среднее 5.0' -and @($script:Histories[$rk]).Count -eq 1) "SGLang rate after idle is measured only between subsequent published change and stays unbiased 5.0 tok/s"
+$pcadence = @(0.0, 0.0, 0.0, 30.0, 30.0, 30.0, 60.0); $pviews = @()
+for ($i = 0; $i -lt $pcadence.Count; $i++) {
+  $prow = MakeVllmRaw 0.0; $prow.PromptProcessed = [double]$pcadence[$i]
+  $pstate = Resolve-MonitorState @($prow) ([double](20 + $i))
+  $pviews += $pstate.View
+}
+Assert-True ($pviews[0].RightValue -eq '—' -and $pviews[2].RightValue -eq '—') "periodic cumulative prompt counter without change shows no fabricated prefill"
+Assert-True ($pviews[3].RightValue -eq '30.0 tok/s' -and $pviews[4].RightValue -eq '—' -and $pviews[5].RightValue -eq '—') "prefill delta is live only on the poll where cumulative prompt tokens advance (official prefill snapshots are immediate, not decode-batched)"
+Assert-True ($pviews[6].RightValue -eq '30.0 tok/s' -and [math]::Abs([double]$script:LlamaStates[$rk].LastPrefill - 30.0) -lt 0.001) "next prefill advance is measured against the adjacent poll, not charged the frozen decode wait"
+$np = MakeVllmRaw 100.0; $np.PromptProcessed = 100.0; $npState = $null
+$npState = Update-LlamaRate $np $npState 30.0
+$np = MakeVllmRaw 100.0; $np.PromptProcessed = 100.0
+$npState = Update-LlamaRate $np $npState 31.0
+Assert-True (-not $np.PrefillLive -and $null -eq $np.PrefillTps) "vLLM flat prompt counter during decode exports no stale prefill"
+$np = MakeVllmRaw 101.0; $np.PromptProcessed = 110.0
+$npState = Update-LlamaRate $np $npState 32.0
+Assert-True ($np.PrefillLive -and [math]::Abs([double]$np.PrefillTps - 10.0) -lt 0.001) "vLLM next request prefill 10 tokens in the fresh one-second poll is 10 tok/s, not diluted by prior decode wait"
 $script:Histories = @{}; $script:LmHistorySeq = @{}; $script:LastActive = @{}; $script:LlamaStates = @{}; $script:ManualId = ''
 $histSnap = $lm.Clone(); $histSnap.Id = 'lmstudio|http://127.0.0.1:9'; $histSnap.CompletedSeq = 1; $histSnap.CompletedTps = 111.1; $histSnap.CompletedMeanTps = 111.1; $histSnap.CompletedPredictedTokens = 100
 $null = Resolve-MonitorState @($histSnap) 100.0

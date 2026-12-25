@@ -1,5 +1,5 @@
 ﻿# strata-overlay.ps1 — universal compact always-on-top translucent local AI engine monitor.
-# v2.0: discovers local engines via loopback API signatures and read-only process inspection,
+# v2.1.0: discovers local engines via loopback API signatures and read-only process inspection,
 # keeps the rich PolyStrata view and adds Ollama, llama.cpp, ComfyUI, LM Studio/OpenAI-compatible
 # adapters plus a process-only fallback. No engine internals are changed or controlled.
 # Control: drag by header, wheel = opacity, – = collapse to strip, X / Esc = close,
@@ -138,7 +138,7 @@ function Invoke-HttpResponse([string]$url, [int]$timeoutMs = 1200, [string]$apiK
   $resp = $null
   $reader = $null
   $tcp = $null
-  $result = @{ Ok = $false; Status = 0; Json = $null }
+  $result = @{ Ok = $false; RawOk = $false; Status = 0; Json = $null; Text = "" }
   try {
     $uri = [Uri]$url
     if (-not $uri.IsAbsoluteUri -or $uri.Scheme -notin @("http", "https")) { return $result }
@@ -156,14 +156,16 @@ function Invoke-HttpResponse([string]$url, [int]$timeoutMs = 1200, [string]$apiK
     $req.Accept = "application/json"
     $req.Proxy = [System.Net.GlobalProxySelection]::GetEmptyWebProxy()
     $req.KeepAlive = $false
-    $req.UserAgent = "EngineOverlay/2.0"
+    $req.UserAgent = "EngineOverlay/2.1"
     if ($apiKey) { $req.Headers.Add("Authorization", "Bearer " + $apiKey) }
     $resp = $req.GetResponse()
     $result.Status = [int]$resp.StatusCode
     $stream = $resp.GetResponseStream()
     $reader = New-Object System.IO.StreamReader($stream, [System.Text.Encoding]::UTF8)
     $txt = $reader.ReadToEnd()
+    $result.Text = [string]$txt
     if ($txt -and $txt.Trim()) {
+      $result.RawOk = $true
       try { $result.Json = ($txt | ConvertFrom-Json); $result.Ok = $true } catch { }
     }
     return $result
@@ -188,6 +190,39 @@ function Invoke-HttpResponse([string]$url, [int]$timeoutMs = 1200, [string]$apiK
 function Invoke-HttpJson([string]$url, [int]$timeoutMs = 1200, [string]$apiKey = "") {
   $r = Invoke-HttpResponse $url $timeoutMs $apiKey
   if ($r.Ok -and $null -ne $r.Json) { return $r.Json }
+  return $null
+}
+function Invoke-HttpText([string]$url, [int]$timeoutMs = 900, [string]$apiKey = "") {
+  $r = Invoke-HttpResponse $url $timeoutMs $apiKey
+  if ($r.RawOk -and $r.Text) { return [string]$r.Text }
+  return $null
+}
+function ConvertFrom-PrometheusText([string]$text) {
+  $metrics = @{}
+  if (-not $text) { return $metrics }
+  foreach ($rawLine in ($text -split "`r?`n")) {
+    $line = $rawLine.Trim()
+    if (-not $line -or $line.StartsWith("#")) { continue }
+    $m = [regex]::Match($line, '^([a-zA-Z_:][a-zA-Z0-9_:]*)(?:\{.*\})?\s+(\S+)(?:\s+\S+)?$')
+    if (-not $m.Success) { continue }
+    $name = $m.Groups[1].Value
+    $v = 0.0
+    if (-not [double]::TryParse($m.Groups[2].Value, [System.Globalization.NumberStyles]::Float, $script:Inv, [ref]$v)) { continue }
+    if ([double]::IsNaN($v) -or [double]::IsInfinity($v)) { continue }
+    if (-not $metrics.ContainsKey($name)) { $metrics[$name] = @{ Sum = 0.0; Count = 0; Min = $v; Max = $v; Last = $v } }
+    $a = $metrics[$name]
+    $a.Sum += $v; $a.Count += 1; $a.Last = $v
+    if ($v -lt [double]$a.Min) { $a.Min = $v }
+    if ($v -gt [double]$a.Max) { $a.Max = $v }
+  }
+  return $metrics
+}
+function Get-PromSum($metrics, [string]$name) {
+  if ($metrics.ContainsKey($name)) { return [double]$metrics[$name].Sum }
+  return $null
+}
+function Get-PromMax($metrics, [string]$name) {
+  if ($metrics.ContainsKey($name)) { return [double]$metrics[$name].Max }
   return $null
 }
 function FmtN($v, [string]$fmt = "0.0") {
@@ -623,6 +658,28 @@ function Test-OpenAiApi([string]$url, [int]$timeoutMs = 650) {
   if ($null -eq $data) { return $false }
   return ($data -is [System.Collections.IList])
 }
+function Get-OpenAiFlavor([string]$url, [int]$timeoutMs = 650) {
+  $owners = @()
+  $r = Invoke-HttpJson ($url + "/v1/models") $timeoutMs
+  if ($null -ne $r) {
+    foreach ($m in @(Get-List (Get-Field $r "data"))) {
+      if ($null -ne $m) { $owners += ([string](Get-Field $m "owned_by")).ToLowerInvariant() }
+    }
+  }
+  $metricsText = Invoke-HttpText ($url + "/metrics") $timeoutMs
+  if ($metricsText) {
+    if ($metricsText -match '(?m)^(?:#\s+(?:HELP|TYPE)\s+)?vllm:' -and $owners -contains "vllm") { return "vllm" }
+    if ($metricsText -match '(?m)^(?:#\s+(?:HELP|TYPE)\s+)?sglang:' -and $owners -contains "sglang") { return "sglang" }
+  }
+  $info = Invoke-HttpJson ($url + "/server_info") $timeoutMs
+  if ($null -eq $info) { $info = Invoke-HttpJson ($url + "/get_server_info") $timeoutMs }
+  if ($null -ne $info -and $owners -contains "sglang" -and ($null -ne (Get-Field $info "model_path") -or $null -ne (Get-Field $info "model") -or $null -ne (Get-Field $info "context_length") -or $null -ne (Get-Field $info "context-length"))) { return "sglang" }
+  return ""
+}
+function Set-OpenAiFlavorLabel($cand, [string]$flavor) {
+  if ($flavor -eq "vllm") { $cand.ProcLabel = "vLLM" }
+  elseif ($flavor -eq "sglang") { $cand.ProcLabel = "SGLang" }
+}
 function Get-CandidateKind($cand) {
   $url = [string]$cand.Url
   if (-not $url) { return "process" }
@@ -645,11 +702,11 @@ function Get-CandidateKind($cand) {
   } elseif ($hint -eq "lmstudio") {
     if (Test-LmStudioApi $url) { return "lmstudio" }
     if (Test-LlamaApi $url) { return "llamacpp" }
-    if (Test-OpenAiApi $url) { return "openai" }
+    if (Test-OpenAiApi $url) { Set-OpenAiFlavorLabel $cand (Get-OpenAiFlavor $url); return "openai" }
   } elseif ($hint -eq "openai") {
     if (Test-LlamaApi $url) { return "llamacpp" }
     if (Test-LmStudioApi $url) { return "lmstudio" }
-    if (Test-OpenAiApi $url) { return "openai" }
+    if (Test-OpenAiApi $url) { Set-OpenAiFlavorLabel $cand (Get-OpenAiFlavor $url); return "openai" }
   }
   if ($hint -ne "auto" -and $hint -ne "polystrata" -and $hint -ne "ollama" -and $hint -ne "comfyui" -and $hint -ne "llamacpp" -and $hint -ne "lmstudio" -and $hint -ne "openai") {
     return $null
@@ -660,7 +717,7 @@ function Get-CandidateKind($cand) {
   if ($hint -ne "polystrata" -and (Test-PolyApi $url)) { $cand.Verified = $true; return "polystrata" }
   if ($hint -ne "llamacpp" -and (Test-LlamaApi $url)) { return "llamacpp" }
   if (Test-LmStudioApi $url) { return "lmstudio" }
-  if (Test-OpenAiApi $url) { return "openai" }
+  if (Test-OpenAiApi $url) { Set-OpenAiFlavorLabel $cand (Get-OpenAiFlavor $url); return "openai" }
   return $null
 }
 function Get-EngineLabel([string]$kind, $cand) {
@@ -1173,9 +1230,129 @@ function Get-LmStudioSnapshot($desc) {
   }
   return $s
 }
+function Update-OpenAiRuntimeMetrics($s, [string]$metricsText, [string]$url) {
+  if (-not $metricsText) { return }
+  $metrics = ConvertFrom-PrometheusText $metricsText
+  $isVllm = $metricsText -match '(?m)^(?:#\s+(?:HELP|TYPE)\s+)?vllm:'
+  $isSglang = $metricsText -match '(?m)^(?:#\s+(?:HELP|TYPE)\s+)?sglang:'
+  $owners = @($s.Models | ForEach-Object { ([string]$_.Owner).ToLowerInvariant() })
+  if ($isVllm) {
+    if ($owners -notcontains "vllm") {
+      if ($owners.Count -gt 0) { $s.TelemetryWarning = "vllm: метрики найдены, но /v1/models не подтверждает owned_by=vllm — телеметрия не подключена" }
+      return
+    }
+    $s.EngineFlavor = "vllm"
+    $running = Get-PromSum $metrics "vllm:num_requests_running"
+    $waiting = Get-PromSum $metrics "vllm:num_requests_waiting"
+    $generation = Get-PromSum $metrics "vllm:generation_tokens_total"
+    $prompt = Get-PromSum $metrics "vllm:prompt_tokens_total"
+    $cached = Get-PromSum $metrics "vllm:prompt_tokens_cached_total"
+    $kv = Get-PromMax $metrics "vllm:kv_cache_usage_perc"
+    $ttftSum = Get-PromSum $metrics "vllm:time_to_first_token_seconds_sum"
+    $ttftCount = Get-PromSum $metrics "vllm:time_to_first_token_seconds_count"
+    if ($null -ne $running) { $s.VllmRunning = $running; $s.Loaded = $true; $s.Active = ($running -gt 0) }
+    if ($null -ne $waiting) { $s.VllmWaiting = $waiting }
+    if ($s.Active) { $s.Busy = 1000.0 + [double]$running * 100.0 + [double](Pick $waiting 0) }
+    if ($null -ne $generation) { $s.DecodeTotal = $generation; $s.SupportsTps = $true }
+    if ($null -ne $prompt) {
+      $s.PromptTokensTotal = $prompt
+      if ($null -ne $cached -and $cached -le $prompt) {
+        $s.PromptCachedTotal = $cached; $s.PromptProcessed = $prompt - $cached; $s.PromptIncludesCache = $false
+      } else {
+        $s.PromptCachedTotal = $null; $s.PromptProcessed = $prompt; $s.PromptIncludesCache = $true
+      }
+    }
+    if ($null -ne $kv) { if ($kv -le 1.0) { $s.KvCachePerc = $kv * 100.0 } else { $s.KvCachePerc = $kv } }
+    if ($null -ne $ttftSum -and $null -ne $ttftCount -and $ttftCount -gt 0) {
+      $s.TtftSum = $ttftSum; $s.TtftCount = $ttftCount; $s.TtftMeanSec = $ttftSum / $ttftCount
+    }
+    $s.CumulativeCounters = $true
+    $s.RuntimeSource = "vLLM /metrics"
+    return
+  }
+  if ($isSglang) {
+    if ($owners -notcontains "sglang") {
+      if ($owners.Count -gt 0) { $s.TelemetryWarning = "sglang: метрики найдены, но /v1/models не подтверждает owned_by=sglang — телеметрия не подключена" }
+      return
+    }
+    $s.EngineFlavor = "sglang"
+    $s.RuntimeSource = "SGLang /metrics"
+  }
+}
+function Update-SglangLoads($s, $resp) {
+  if ($null -eq $resp) { return $false }
+  $s.EngineFlavor = "sglang"
+  $version = Get-Field $resp "version"
+  if ($version -is [string]) { $s.Version = $version }
+  $accelerator = Get-Field $resp "accelerator"
+  if ($accelerator -is [string]) { $s.SglangAccelerator = $accelerator }
+  $loadsVal = Get-Field $resp "loads"
+  if ($null -eq $loadsVal) {
+    if ($resp -is [System.Collections.IList] -or $resp -is [string]) { $loadsVal = $resp }
+    elseif ($null -ne (Get-Field $resp "num_running_reqs") -or $null -ne (Get-Field $resp "dp_rank")) { $loadsVal = @($resp) }
+  }
+  $loads = @(Get-List $loadsVal)
+  if ($loads.Count -eq 0) { return $false }
+  $running = 0.0; $waiting = 0.0; $seenRunning = $false; $seenWaiting = $false
+  $decoded = 0.0; $seenDecoded = $false; $prefill = 0.0; $seenPrefill = $false
+  $usedTokens = 0.0; $capTokens = 0.0; $seenUsed = $false; $seenCap = $false
+  $reportedTps = 0.0; $seenReported = $false
+  $cacheHit = 0.0; $seenCache = $false
+  $tokenUsageMax = 0.0; $seenTokenUsage = $false
+  $weightGB = 0.0; $kvGB = 0.0; $seenMem = $false
+  foreach ($load in $loads) {
+    if ($null -eq $load) { continue }
+    $v = Get-Field $load "num_running_reqs"
+    if ($null -ne $v) { try { $running += [double]$v; $seenRunning = $true } catch { } }
+    $v = Get-Field $load "num_waiting_reqs"
+    if ($null -ne $v) { try { $waiting += [double]$v; $seenWaiting = $true } catch { } }
+    $v = Get-Field $load "total_prefill_uncached_tokens"
+    if ($null -ne $v) { try { $prefill += [double]$v; $seenPrefill = $true } catch { } }
+    $moments = Get-Field $load "decode_moments"
+    if ($moments -is [System.Collections.IList] -and $moments.Count -ge 6) {
+      try { $decoded += [double]$moments[5]; $seenDecoded = $true } catch { }
+    }
+    $v = Get-Field $load "num_used_tokens"
+    if ($null -ne $v) { try { $usedTokens += [double]$v; $seenUsed = $true } catch { } }
+    $v = Get-Field $load "max_total_num_tokens"
+    if ($null -ne $v) { try { $capTokens += [double]$v; $seenCap = $true } catch { } }
+    $v = Get-Field $load "gen_throughput"
+    if ($null -ne $v) { try { $g = [double]$v; if ($g -ge 0) { $reportedTps += $g; $seenReported = $true } } catch { } }
+    $v = Get-Field $load "cache_hit_rate"
+    if ($null -ne $v) { try { $c = [double]$v; if ($c -gt $cacheHit) { $cacheHit = $c }; $seenCache = $true } catch { } }
+    $v = Get-Field $load "token_usage"
+    if ($null -ne $v) { try { $tu = [double]$v; if ($tu -gt $tokenUsageMax) { $tokenUsageMax = $tu }; $seenTokenUsage = $true } catch { } }
+    $mem = Get-Field $load "memory"
+    if ($null -ne $mem) {
+      $w = Get-Field $mem "weight_gb"; $k = Get-Field $mem "kv_cache_gb"
+      if ($null -ne $w) { try { $weightGB += [double]$w; $seenMem = $true } catch { } }
+      if ($null -ne $k) { try { $kvGB += [double]$k; $seenMem = $true } catch { } }
+    }
+  }
+  if (-not $seenRunning) { return $false }
+  $s.SglangRunning = $running
+  if ($seenWaiting) { $s.SglangWaiting = $waiting }
+  $s.Loaded = $true
+  $s.Active = ($running -gt 0)
+  if ($s.Active) { $s.Busy = 1000.0 + $running * 100.0 + $(if ($seenWaiting) { $waiting } else { 0.0 }) }
+  if ($seenPrefill) { $s.PromptProcessed = $prefill; $s.PromptIncludesCache = $false }
+  if ($seenDecoded) { $s.DecodeTotal = $decoded }
+  if ($seenDecoded -or $seenPrefill) { $s.SupportsTps = $true }
+  if ($seenReported -and $seenRunning) { $s.SglangReportedTps = $reportedTps }
+  if ($seenUsed) { $s.SglangTokensUsed = $usedTokens }
+  if ($seenCap) { $s.SglangTokensCapacity = $capTokens }
+  if ($seenUsed -and $seenCap -and $capTokens -gt 0) { $s.KvCachePerc = 100.0 * $usedTokens / $capTokens }
+  elseif ($seenTokenUsage) { if ($tokenUsageMax -le 1.0) { $s.KvCachePerc = $tokenUsageMax * 100.0 } else { $s.KvCachePerc = $tokenUsageMax } }
+  if ($seenCache) { $c = $cacheHit; if ($c -le 1.0) { $s.SglangCacheHitPerc = $c * 100.0 } else { $s.SglangCacheHitPerc = $c } }
+  if ($seenMem) { $s.SglangMemoryWeightGB = $weightGB; $s.SglangMemoryKvGB = $kvGB }
+  $s.CumulativeCounters = $true
+  $s.CumulativePeriodicCounters = $true
+  $s.RuntimeSource = "SGLang /v1/loads?include=all"
+  return $true
+}
 function Get-OpenAiSnapshot($desc) {
   $s = New-BaseSnap $desc
-  $r = Invoke-HttpJson ($desc.Url + "/v1/models") 1300
+  $r = Invoke-HttpJson ($desc.Url + "/v1/models") 2000
   if ($null -eq $r) { return $s }
   $s.Online = $true
   $models = @()
@@ -1193,6 +1370,31 @@ function Get-OpenAiSnapshot($desc) {
   $s.Active = $false
   $s.Busy = 0.0
   $s.SupportsTps = $false
+  if ($models.Count -gt 0) { $s.Model = [string]$models[0].Id }
+  $metricsText = Invoke-HttpText ($desc.Url + "/metrics") 2500
+  if ($metricsText) { Update-OpenAiRuntimeMetrics $s $metricsText $desc.Url }
+  $owners = @($models | ForEach-Object { ([string]$_.Owner).ToLowerInvariant() })
+  $sglangHint = ($s.EngineFlavor -eq "sglang" -or ($s.Name -eq "SGLang" -and $owners -contains "sglang"))
+  if ($sglangHint) {
+    $s.EngineFlavor = "sglang"
+    $loadsResp = Invoke-HttpJson ($desc.Url + "/v1/loads?include=all") 2500
+    if ($null -eq $loadsResp) { $loadsResp = Invoke-HttpJson ($desc.Url + "/v1/loads") 1100 }
+    if ($null -eq $loadsResp) { $loadsResp = Invoke-HttpJson ($desc.Url + "/get_load") 900 }
+    if ($null -ne $loadsResp) { [void](Update-SglangLoads $s $loadsResp) }
+  }
+  if ($s.EngineFlavor -eq "vllm") {
+    if ($null -eq $script:OpenAiVersionCache) { $script:OpenAiVersionCache = @{} }
+    if (-not $script:OpenAiVersionCache.ContainsKey([string]$desc.Url) -or -not $script:OpenAiVersionCache[[string]$desc.Url]) {
+      $cachedVersion = ""
+      $version = Invoke-HttpJson ($desc.Url + "/version") 900
+      if ($null -ne $version) {
+        $v = Pick (Get-Field $version "version") $version
+        if ($v -is [string] -or $v -is [double] -or $v -is [int]) { $cachedVersion = [string]$v }
+      }
+      if ($cachedVersion) { $script:OpenAiVersionCache[[string]$desc.Url] = $cachedVersion }
+    }
+    $s.Version = [string]$script:OpenAiVersionCache[[string]$desc.Url]
+  }
   return $s
 }
 function Get-ProcessSnapshot($desc) {
@@ -1232,47 +1434,133 @@ function Get-EngineSnapshot($desc) {
 }
 function Update-LlamaRate($snap, $state, [double]$nowSec) {
   if ($null -eq $state) {
-    $state = @{ PrevN = $null; PrevTime = $null; LastTps = $null; Sum = 0.0; Count = 0; PrevProc = $null; PrevProcTime = $null; LastPrefill = $null }
+    $state = @{ PrevN = $null; PrevTime = $null; LastTps = $null; Sum = 0.0; Count = 0; PrevProc = $null; PrevProcTime = $null; LastPrefill = $null; PrevTtftSum = $null; PrevTtftCount = $null; LastTtftMean = $null }
   }
   if (-not $state.ContainsKey("PrevProc")) { $state.PrevProc = $null; $state.PrevProcTime = $null; $state.LastPrefill = $null }
+  if (-not $state.ContainsKey("PrevTtftSum")) { $state.PrevTtftSum = $null; $state.PrevTtftCount = $null; $state.LastTtftMean = $null }
+  if (-not $state.ContainsKey("PrevDecodeActive")) { $state.PrevDecodeActive = $false }
   $snap.LiveTps = $null; $snap.PrefillLive = $false
+  $snap.TtftWindowMeanSec = $null
   $active = ([bool]$snap.SupportsTps -and [bool]$snap.Active)
+  $cumulative = [bool]$snap.CumulativeCounters
+  $periodicDecode = [bool]$snap.CumulativePeriodicCounters
   $snap.Live = $false
-  # Decode rate: n_decoded may only grow inside one active task. Missing or reset counters are ignored.
-  if ($active -and $null -ne $snap.DecodeTotal -and $null -ne $state.PrevN -and $null -ne $state.PrevTime -and $nowSec -gt [double]$state.PrevTime -and [double]$snap.DecodeTotal -ge [double]$state.PrevN) {
-    $dt = $nowSec - [double]$state.PrevTime
-    $delta = [double]$snap.DecodeTotal - [double]$state.PrevN
-    if ($dt -gt 0.05) {
-      $tps = $delta / $dt
-      $snap.LiveTps = $tps
-      if ($delta -gt 0) {
+  if (-not $cumulative) {
+    # Per-task counters (llama.cpp / Ollama runner): n_decoded may only grow inside one active task.
+    # Missing or reset counters are ignored; the last completed rate may remain as labelled history.
+    if ($active -and $null -ne $snap.DecodeTotal -and $null -ne $state.PrevN -and $null -ne $state.PrevTime -and $nowSec -gt [double]$state.PrevTime -and [double]$snap.DecodeTotal -ge [double]$state.PrevN) {
+      $dt = $nowSec - [double]$state.PrevTime
+      $delta = [double]$snap.DecodeTotal - [double]$state.PrevN
+      if ($dt -gt 0.05) {
+        $tps = $delta / $dt
+        $snap.LiveTps = $tps
+        if ($delta -gt 0) {
+          $state.LastTps = $tps
+          $state.Sum += $tps
+          $state.Count += 1
+          $snap.Live = $true
+          $snap.MainTps = $tps
+        }
+      }
+    }
+    if ($active -and $null -ne $snap.DecodeTotal) { $state.PrevN = $snap.DecodeTotal; $state.PrevTime = $nowSec }
+    else { $state.PrevN = $null; $state.PrevTime = $null }
+    if ($null -eq $snap.MainTps) { $snap.MainTps = $state.LastTps; $snap.Live = $false }
+  } else {
+    # Cumulative engine counters. SGLang publishes /v1/loads snapshots only every N decode steps,
+    # so equal readings do not mean "zero tokens this second". Keep the timestamp of the previous
+    # reading until the counter changes; then average the whole interval between changes.
+    # While idle, advance the zero-rate baseline so a request starting between polls is not
+    # averaged over the preceding idle time. Only a positive fresh delta is exported as live.
+    if (-not $active) {
+      if ($null -ne $snap.DecodeTotal) { $state.PrevN = $snap.DecodeTotal; $state.PrevTime = $nowSec }
+      else { $state.PrevN = $null; $state.PrevTime = $null }
+      $state.PrevDecodeActive = $false
+    } elseif ($null -eq $snap.DecodeTotal) {
+      $state.PrevN = $null; $state.PrevTime = $null
+      $state.PrevDecodeActive = $true
+    } elseif ($periodicDecode -and -not [bool]$state.PrevDecodeActive) {
+      # Periodic publisher just transitioned from idle/start. Its first already-changed
+      # reading may contain an unknown mix of startup/prefill and decode time; use it
+      # only as the new baseline, never as a positive rate. The next publication measures normally.
+      $state.PrevN = $snap.DecodeTotal; $state.PrevTime = $nowSec
+      $state.PrevDecodeActive = $true
+    } elseif ($null -eq $state.PrevN -or $null -eq $state.PrevTime -or $nowSec -le [double]$state.PrevTime -or [double]$snap.DecodeTotal -lt [double]$state.PrevN) {
+      $state.PrevN = $snap.DecodeTotal; $state.PrevTime = $nowSec
+      $state.PrevDecodeActive = $true
+    } elseif ([double]$snap.DecodeTotal -gt [double]$state.PrevN) {
+      $dt = $nowSec - [double]$state.PrevTime
+      $delta = [double]$snap.DecodeTotal - [double]$state.PrevN
+      if ($dt -gt 0.05) {
+        $tps = $delta / $dt
         $state.LastTps = $tps
         $state.Sum += $tps
         $state.Count += 1
         $snap.Live = $true
+        $snap.LiveTps = $tps
         $snap.MainTps = $tps
+        $state.PrevN = $snap.DecodeTotal; $state.PrevTime = $nowSec
       }
+      $state.PrevDecodeActive = $true
     }
+    # Equal readings while active deliberately leave PrevN/PrevTime untouched.
+    if (-not $snap.Live) { $snap.MainTps = $null }
   }
-  if ($active -and $null -ne $snap.DecodeTotal) { $state.PrevN = $snap.DecodeTotal; $state.PrevTime = $nowSec }
-  else { $state.PrevN = $null; $state.PrevTime = $null }
-  if ($null -eq $snap.MainTps) { $snap.MainTps = $state.LastTps; $snap.Live = $false }
   $snap.LastTps = $state.LastTps
   if ($state.Count -gt 0) { $snap.MeanTps = $state.Sum / $state.Count } else { $snap.MeanTps = $null }
   # Prefill rate: n_prompt_tokens_processed rises while a prompt is being read,
   # then freezes during decode. Only a positive delta yields a new prefill sample.
-  if ($active -and $null -ne $snap.PromptProcessed -and $null -ne $state.PrevProc -and $null -ne $state.PrevProcTime -and $nowSec -gt [double]$state.PrevProcTime) {
-    $pdt = $nowSec - [double]$state.PrevProcTime
-    $pdelta = [double]$snap.PromptProcessed - [double]$state.PrevProc
-    if ($pdt -gt 0.05 -and $pdelta -gt 0) {
-      $state.LastPrefill = $pdelta / $pdt
-      $snap.PrefillLive = $true
+  if (-not $cumulative) {
+    if ($active -and $null -ne $snap.PromptProcessed -and $null -ne $state.PrevProc -and $null -ne $state.PrevProcTime -and $nowSec -gt [double]$state.PrevProcTime) {
+      $pdt = $nowSec - [double]$state.PrevProcTime
+      $pdelta = [double]$snap.PromptProcessed - [double]$state.PrevProc
+      if ($pdt -gt 0.05 -and $pdelta -gt 0) {
+        $state.LastPrefill = $pdelta / $pdt
+        $snap.PrefillLive = $true
+      }
     }
+    if ($active -and $null -ne $snap.PromptProcessed) { $state.PrevProc = $snap.PromptProcessed; $state.PrevProcTime = $nowSec }
+    else { $state.PrevProc = $null; $state.PrevProcTime = $null }
+    $snap.PrefillTps = $state.LastPrefill
+    $snap.Prefill = $state.LastPrefill
+  } else {
+    # Prefill uses the adjacent-poll interval, not the frozen decode publication timestamp:
+    # official SGLang publishes prefill/idle snapshots immediately (only decode snapshots are
+    # batched every N steps), and vLLM exposes prompt tokens as prefill work is accounted.
+    # Keeping an old timestamp across decode would charge the previous answer's decode time
+    # to the next request's prefill. A frozen counter still exports no numeric prefill.
+    if (-not $active) {
+      if ($null -ne $snap.PromptProcessed) { $state.PrevProc = $snap.PromptProcessed; $state.PrevProcTime = $nowSec }
+      else { $state.PrevProc = $null; $state.PrevProcTime = $null }
+    } elseif ($null -ne $snap.PromptProcessed) {
+      if ($null -ne $state.PrevProc -and $null -ne $state.PrevProcTime -and $nowSec -gt [double]$state.PrevProcTime) {
+        $pdt = $nowSec - [double]$state.PrevProcTime
+        $pdelta = [double]$snap.PromptProcessed - [double]$state.PrevProc
+        if ($pdt -gt 0.05 -and $pdelta -gt 0) {
+          $state.LastPrefill = $pdelta / $pdt
+          $snap.PrefillLive = $true
+        }
+      }
+      $state.PrevProc = $snap.PromptProcessed; $state.PrevProcTime = $nowSec
+    } else {
+      $state.PrevProc = $null; $state.PrevProcTime = $null
+    }
+    if ($snap.PrefillLive) { $snap.PrefillTps = $state.LastPrefill; $snap.Prefill = $state.LastPrefill }
+    else { $snap.PrefillTps = $null; $snap.Prefill = $null }
   }
-  if ($active -and $null -ne $snap.PromptProcessed) { $state.PrevProc = $snap.PromptProcessed; $state.PrevProcTime = $nowSec }
-  else { $state.PrevProc = $null; $state.PrevProcTime = $null }
-  $snap.PrefillTps = $state.LastPrefill
-  $snap.Prefill = $state.LastPrefill
+  # vLLM TTFT histogram: each newly observed first token adds one count and its TTFT to the sum.
+  # Export a window mean only on a fresh positive count delta; flat polls and resets export nothing.
+  # The view may then fall back to the current cumulative lifetime mean, explicitly labelled.
+  if ($snap.Kind -eq "openai" -and $null -ne $snap.TtftSum -and $null -ne $snap.TtftCount) {
+    if ($null -ne $state.PrevTtftSum -and $null -ne $state.PrevTtftCount -and [double]$snap.TtftCount -gt [double]$state.PrevTtftCount -and [double]$snap.TtftSum -ge [double]$state.PrevTtftSum) {
+      $ttftDeltaCount = [double]$snap.TtftCount - [double]$state.PrevTtftCount
+      if ($ttftDeltaCount -gt 0) {
+        $state.LastTtftMean = ([double]$snap.TtftSum - [double]$state.PrevTtftSum) / $ttftDeltaCount
+        $snap.TtftWindowMeanSec = $state.LastTtftMean
+      }
+    }
+    $state.PrevTtftSum = $snap.TtftSum; $state.PrevTtftCount = $snap.TtftCount
+  }
   return $state
 }
 
@@ -1453,7 +1741,7 @@ function Format-OllamaView($snap) {
     }
     if ($useTps) {
       $v.RightLabel = "PREFILL"; $v.RightTone = "blue"
-      if ($null -ne $snap.PrefillTps -and [double]$snap.PrefillTps -gt 0) { $v.RightValue = (FmtRate $snap.PrefillTps) + " tok/s" } else { $v.RightValue = "—" }
+      if ($snap.PrefillLive -and $null -ne $snap.PrefillTps -and [double]$snap.PrefillTps -gt 0) { $v.RightValue = (FmtRate $snap.PrefillTps) + " tok/s" } else { $v.RightValue = "—" }
     } else {
       $v.RightLabel = "МОДЕЛЕЙ"; $v.RightValue = [string]$count
     }
@@ -1579,7 +1867,7 @@ function Format-LlamaView($snap, $history) {
     if ($null -ne $snap.MeanTps) { $v.Aux2 = "среднее " + (FmtN $snap.MeanTps "0.0") } else { $v.Aux2 = "" }
   }
   $v.RightLabel = "PREFILL"; $v.RightTone = "blue"
-  if ($null -ne $snap.PrefillTps -and [double]$snap.PrefillTps -gt 0) { $v.RightValue = (FmtRate $snap.PrefillTps) + " tok/s" } else { $v.RightValue = "—" }
+  if ($snap.PrefillLive -and $null -ne $snap.PrefillTps -and [double]$snap.PrefillTps -gt 0) { $v.RightValue = (FmtRate $snap.PrefillTps) + " tok/s" } else { $v.RightValue = "—" }
   $rows = @()
   if ($snap.SlotsKnown) {
     $rows += New-Detail ("контекст " + (FmtI $snap.Ctx) + " ток. · слотов " + $snap.TotalSlots + " · занято " + $snap.BusyCount) "blue"
@@ -1715,7 +2003,124 @@ function Format-LmStudioView($snap, $history) {
   if ($null -ne $history -and @($history).Count -ge 2) { $v.Hist = @($history) }
   return $v
 }
-function Format-OpenAiView($snap) {
+function Format-VllmView($snap, $history) {
+  $v = New-View
+  $v.Name = $snap.Name; $v.Kind = "openai"; $v.EngineId = $snap.Id
+  $models = @($snap.Models)
+  $subParts = @()
+  if ($models.Count -gt 0 -and $models[0].Id) { $subParts += [string]$models[0].Id }
+  if ($snap.Version) { $subParts += ("v" + $snap.Version) }
+  if ($subParts.Count -eq 0) { $subParts += "OpenAI API" }
+  $v.Sub = ($subParts -join " · ")
+  if ($snap.Active) { $v.Dot = "green"; $v.StateTone = "green"; $v.State = "generating"; $v.MainTone = "green" }
+  elseif ($null -ne $snap.VllmRunning) { $v.Dot = "blue"; $v.StateTone = "blue"; $v.State = "idle"; $v.MainTone = "blue" }
+  else { $v.Dot = "amber"; $v.StateTone = "amber"; $v.State = "ограниченная телеметрия"; $v.MainTone = "blue" }
+  $v.MainUnit = "tok/s"
+  if ($snap.Live -and $null -ne $snap.MainTps) {
+    $v.MainValue = FmtN $snap.MainTps "0.0"
+    if ($null -ne $snap.MeanTps) { $v.Aux1 = "среднее " + (FmtN $snap.MeanTps "0.0") } else { $v.Aux1 = "живая оценка" }
+    $v.Aux2 = ""
+  } else {
+    $v.MainValue = "—"
+    if ($snap.Active) { $v.Aux1 = "ожидание свежего замера" } else { $v.Aux1 = "ожидание запроса" }
+    $v.Aux2 = ""
+  }
+  $v.RightLabel = "PREFILL"; $v.RightTone = "blue"
+  if ($snap.PrefillLive -and $null -ne $snap.PrefillTps -and [double]$snap.PrefillTps -gt 0) { $v.RightValue = (FmtRate $snap.PrefillTps) + " tok/s" } else { $v.RightValue = "—" }
+  $rows = @()
+  if ($null -ne $snap.VllmRunning) {
+    $q = "очередь: выполняется " + (FmtI $snap.VllmRunning)
+    if ($null -ne $snap.VllmWaiting) { $q += " · ожидает " + (FmtI $snap.VllmWaiting) } else { $q += " · ожидает —" }
+    $rows += New-Detail $q "text"
+  } else { $rows += New-Detail "очередь: счётчик running отсутствует в /metrics" "amber" }
+  if ($null -ne $snap.KvCachePerc) { $rows += New-Detail ("KV-кэш vLLM: " + (FmtN $snap.KvCachePerc "0.0") + "% занято") "blue" }
+  else { $rows += New-Detail "KV-кэш vLLM: —" "muted" }
+  $tokens = @()
+  if ($null -ne $snap.DecodeTotal) { $tokens += "выдано " + (FmtI $snap.DecodeTotal) + " ток." }
+  if ($null -ne $snap.PromptTokensTotal) { $tokens += "промпт " + (FmtI $snap.PromptTokensTotal) + " ток." }
+  if ($null -ne $snap.PromptCachedTotal) { $tokens += "из кэша " + (FmtI $snap.PromptCachedTotal) + " ток." }
+  if ($tokens.Count -gt 0) { $rows += New-Detail ("счётчики: " + ($tokens -join " · ")) "text" }
+  if ($null -ne $snap.TtftWindowMeanSec) { $rows += New-Detail ("TTFT по histogram (первый токен в окне опроса): " + (FmtN $snap.TtftWindowMeanSec "0.000") + " с") "muted" }
+  elseif ($null -ne $snap.TtftMeanSec) { $rows += New-Detail ("TTFT в среднем за всё время: " + (FmtN $snap.TtftMeanSec "0.000") + " с") "muted" }
+  $rows += New-Rule
+  $src = "источник: vLLM /metrics + /v1/models"
+  if ($snap.Pid -gt 0) { $src += " · PID " + $snap.Pid }
+  if ($snap.EndpointDisplay) { $src += " · " + $snap.EndpointDisplay }
+  $rows += New-Detail $src "dim"
+  $rows += New-Detail "tok/s и prefill — оценки по свежему приросту aggregate-счётчиков; пауза счётчика не ноль и не старая скорость; VRAM карты API не отдаёт" "muted"
+  if ($snap.PromptIncludesCache) { $rows += New-Detail "prefill включает кэшированные токены: счётчик cached_total отсутствует" "dim" }
+  $v.Details = @($rows)
+  if ($snap.Active -and $null -ne $history -and @($history).Count -ge 2) { $v.Hist = @($history) }
+  return $v
+}
+function Format-SglangView($snap, $history) {
+  $v = New-View
+  $v.Name = $snap.Name; $v.Kind = "openai"; $v.EngineId = $snap.Id
+  $subParts = @()
+  if ($snap.Model) { $subParts += [string]$snap.Model }
+  elseif (@($snap.Models).Count -gt 0) { $subParts += [string]$snap.Models[0].Id }
+  else { $subParts += "SGLang" }
+  if ($snap.Version) { $subParts += ("v" + $snap.Version) }
+  if ($snap.SglangAccelerator) { $subParts += [string]$snap.SglangAccelerator }
+  $v.Sub = ($subParts -join " · ")
+  $reportedFallback = $false
+  if ($snap.Active) { $v.Dot = "green"; $v.StateTone = "green"; $v.State = "generating"; $v.MainTone = "green" }
+  elseif ($null -ne $snap.SglangRunning) { $v.Dot = "blue"; $v.StateTone = "blue"; $v.State = "idle"; $v.MainTone = "blue" }
+  else { $v.Dot = "amber"; $v.StateTone = "amber"; $v.State = "ограниченная телеметрия"; $v.MainTone = "blue" }
+  $heroTps = $null
+  if ($snap.Live -and $null -ne $snap.MainTps) { $heroTps = $snap.MainTps }
+  elseif ([bool]$snap.Active -and $null -ne $snap.SglangReportedTps -and [double]$snap.SglangReportedTps -gt 0) { $heroTps = $snap.SglangReportedTps; $reportedFallback = $true }
+  $v.MainValue = FmtN $heroTps "0.0"; $v.MainUnit = "tok/s"
+  if ($reportedFallback) {
+    $v.Aux1 = "gen_throughput движка"
+    if ($null -ne $snap.DecodeTotal) { $v.Aux2 = "официальный gauge; история — по свежим приростам" } else { $v.Aux2 = "без истории до decode_moments[5]" }
+  }
+  elseif ($snap.Live) {
+    if ($null -ne $snap.MeanTps) { $v.Aux1 = "среднее " + (FmtN $snap.MeanTps "0.0") } else { $v.Aux1 = "живая оценка" }
+    $v.Aux2 = ""
+  } else {
+    if ([bool]$snap.Active) { $v.Aux1 = "ожидание свежего замера" } else { $v.Aux1 = "ожидание запроса" }
+    $v.Aux2 = ""
+  }
+  $v.RightLabel = "PREFILL"; $v.RightTone = "blue"
+  if ($snap.PrefillLive -and $null -ne $snap.PrefillTps -and [double]$snap.PrefillTps -gt 0) { $v.RightValue = (FmtRate $snap.PrefillTps) + " tok/s" } else { $v.RightValue = "—" }
+  $rows = @()
+  if ($null -ne $snap.SglangRunning) {
+    $q = "очередь: выполняется " + (FmtI $snap.SglangRunning)
+    if ($null -ne $snap.SglangWaiting) { $q += " · ожидает " + (FmtI $snap.SglangWaiting) } else { $q += " · ожидает —" }
+    $rows += New-Detail $q "text"
+  } else { $rows += New-Detail "очередь: /v1/loads не вернул num_running_reqs" "amber" }
+  if ($null -ne $snap.KvCachePerc) {
+    $kvLine = "KV-кэш SGLang: " + (FmtN $snap.KvCachePerc "0.0") + "%"
+    if ($null -ne $snap.SglangTokensUsed -and $null -ne $snap.SglangTokensCapacity -and [double]$snap.SglangTokensCapacity -gt 0) {
+      $kvLine += " · " + (FmtI $snap.SglangTokensUsed) + " / " + (FmtI $snap.SglangTokensCapacity) + " ток."
+    }
+    $rows += New-Detail $kvLine "blue"
+  } else { $rows += New-Detail "KV-кэш SGLang: —" "muted" }
+  if ($null -ne $snap.SglangMemoryWeightGB -or $null -ne $snap.SglangMemoryKvGB) {
+    $mline = "память модели (по данным движка):"
+    if ($null -ne $snap.SglangMemoryWeightGB) { $mline += " веса " + (FmtN $snap.SglangMemoryWeightGB "0.00") + " ГБ" }
+    if ($null -ne $snap.SglangMemoryKvGB) { $mline += " · KV-пул " + (FmtN $snap.SglangMemoryKvGB "0.00") + " ГБ" }
+    $rows += New-Detail $mline "muted"
+  }
+  if ($null -ne $snap.SglangCacheHitPerc) { $rows += New-Detail ("попаданий в кэш (макс. по DP): " + (FmtN $snap.SglangCacheHitPerc "0.0") + "%") "muted" }
+  $counters = @()
+  if ($null -ne $snap.DecodeTotal) { $counters += "декодировано " + (FmtI $snap.DecodeTotal) + " ток." }
+  if ($null -ne $snap.PromptProcessed) { $counters += "prefill без кэша " + (FmtI $snap.PromptProcessed) + " ток." }
+  if ($counters.Count -gt 0) { $rows += New-Detail ("накопительно: " + ($counters -join " · ")) "text" }
+  $rows += New-Rule
+  $src = "источник: SGLang /v1/loads?include=all + /v1/models"
+  if ($snap.Pid -gt 0) { $src += " · PID " + $snap.Pid }
+  if ($snap.EndpointDisplay) { $src += " · " + $snap.EndpointDisplay }
+  $rows += New-Detail $src "dim"
+  $rows += New-Detail "tok/s и prefill — средние по свежему приросту cumulative-счётчиков между публикациями /v1/loads; пауза счётчика не ноль и не старая скорость; KV-память — по данным движка" "muted"
+  $v.Details = @($rows)
+  if ($snap.Active -and $null -ne $history -and @($history).Count -ge 2) { $v.Hist = @($history) }
+  return $v
+}
+function Format-OpenAiView($snap, $history = $null) {
+  if ($snap.EngineFlavor -eq "vllm") { return Format-VllmView $snap $history }
+  if ($snap.EngineFlavor -eq "sglang") { return Format-SglangView $snap $history }
   $v = New-View
   $v.Name = $snap.Name; $v.Kind = "openai"; $v.EngineId = $snap.Id
   $models = @($snap.Models)
@@ -1736,6 +2141,7 @@ function Format-OpenAiView($snap) {
   }
   if ($models.Count -gt $shown) { $rows += New-Detail ("… ещё " + ($models.Count - $shown)) "muted" }
   if ($shown -eq 0) { $rows += New-Detail "Сервер отвечает, но не перечислил ни одной модели." "muted" }
+  if ($snap.TelemetryWarning) { $rows += New-Detail ([string]$snap.TelemetryWarning) "amber" }
   $rows += New-Rule
   $src = "источник: " + $snap.Name + " /v1/models"
   if ($snap.Pid -gt 0) { $src += " · PID " + $snap.Pid }
@@ -1798,7 +2204,7 @@ function Format-View($snap, [int]$index, [int]$count, [bool]$pinned, $history = 
       "comfyui" { $v = Format-ComfyView $snap }
       "llamacpp" { $v = Format-LlamaView $snap $history }
       "lmstudio" { $v = Format-LmStudioView $snap $history }
-      "openai" { $v = Format-OpenAiView $snap }
+      "openai" { $v = Format-OpenAiView $snap $history }
       "process" { $v = Format-ProcessView $snap }
       default { $v = Format-OfflineView $snap }
     }
@@ -1852,7 +2258,7 @@ function Resolve-MonitorState($rawSnaps, [double]$now) {
   $snaps = @()
   foreach ($rawSnap in @($rawSnaps)) {
     $snap = $rawSnap
-    if ($snap.Kind -eq "llamacpp" -or $snap.Kind -eq "ollama") {
+    if ($snap.Kind -eq "llamacpp" -or $snap.Kind -eq "ollama" -or ($snap.Kind -eq "openai" -and $snap.SupportsTps)) {
       $prevRate = $null
       if ($script:LlamaStates.ContainsKey($snap.Id)) { $prevRate = $script:LlamaStates[$snap.Id] }
       $newRate = Update-LlamaRate $snap $prevRate $now
@@ -1862,9 +2268,9 @@ function Resolve-MonitorState($rawSnaps, [double]$now) {
     $append = $false
     $appendVal = 0.0
     if ($snap.Online -and $snap.SupportsTps -and $null -ne $snap.MainTps) {
-      if ($snap.Kind -eq "llamacpp" -or $snap.Kind -eq "ollama") { $append = ($snap.Active -and $snap.Live -and $null -ne $snap.LiveTps) }
+      if ($snap.Kind -eq "llamacpp" -or $snap.Kind -eq "ollama" -or ($snap.Kind -eq "openai" -and $snap.SupportsTps)) { $append = ($snap.Active -and $snap.Live -and $null -ne $snap.LiveTps) }
       elseif ($snap.Kind -eq "polystrata") { $append = ($snap.Active -and $snap.IsGen) }
-      if ($append) { $appendVal = [double]$snap.MainTps; if ($snap.Kind -eq "llamacpp" -or $snap.Kind -eq "ollama") { $appendVal = [double]$snap.LiveTps } }
+      if ($append) { $appendVal = [double]$snap.MainTps; if ($snap.Kind -eq "llamacpp" -or $snap.Kind -eq "ollama" -or ($snap.Kind -eq "openai" -and $snap.SupportsTps)) { $appendVal = [double]$snap.LiveTps } }
     }
     if ($snap.Kind -eq "lmstudio" -and $null -ne $snap.CompletedSeq -and [int]$snap.CompletedSeq -gt 0) {
       $prevSeq = 0
