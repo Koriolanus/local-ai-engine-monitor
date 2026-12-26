@@ -28,6 +28,7 @@ try {
     $r = Get-Content -LiteralPath $reportPath -Raw -Encoding UTF8 | ConvertFrom-Json
     if ($code -ne 0 -or -not $r.ok) { throw ("UI self-test ($mode) failed (exit " + $code + "): " + ($r | ConvertTo-Json -Depth 6)) }
     if ($r.title -ne "Ollama" -or $r.position -ne "1/3" -or $r.detailRows -lt 3) { throw "Initial render state mismatch" }
+    if ($r.stopButtonText -ne "Остановить движки и выйти" -or -not $r.stopButtonEnabled -or -not $r.stopButtonVisible) { throw ("Stop engines button missing or disabled in rendered window: " + ($r | ConvertTo-Json -Depth 4)) }
     if (-not $r.wrapPropsOk -or -not $r.wrapWidthOk) { throw ("Details wrapping properties/width check failed: " + ($r | ConvertTo-Json -Depth 6)) }
     if ($r.wrapLineGrowth -lt 8 -or $r.wrapWindowGrowth -lt 8) { throw ("Long details did not wrap and grow the auto-height window: text +" + $r.wrapLineGrowth + "px, window +" + $r.wrapWindowGrowth + "px") }
     if (-not $r.wrapRestoredOk) { throw ("Window height did not return after restoring the engine view: initial=" + $r.initialHeight + ", restored=" + $r.wrapRestoredHeight) }
@@ -41,7 +42,7 @@ try {
       if ([int]$r.render.width -lt 300 -or [int]$r.render.height -lt 100) { throw "Preview PNG dimensions invalid" }
       Write-Output ("Preview rendered: " + $PreviewPath + " (" + $r.render.width + "x" + $r.render.height + ")")
     }
-    Write-Output ("UI PASS [" + $mode + "]: " + ($r.steps -join ", ") + "; expanded=" + $r.expandedWidth + ", collapsed=" + $r.collapsedWidth + ", edge drift=" + $r.edgeDrift + "; details wrap: text +" + $r.wrapLineGrowth + "px, window +" + $r.wrapWindowGrowth + "px, restored height=" + $r.wrapRestoredHeight + "px")
+    Write-Output ("UI PASS [" + $mode + "]: " + ($r.steps -join ", ") + "; expanded=" + $r.expandedWidth + ", collapsed=" + $r.collapsedWidth + ", edge drift=" + $r.edgeDrift + "; stop button visible; details wrap: text +" + $r.wrapLineGrowth + "px, window +" + $r.wrapWindowGrowth + "px, restored height=" + $r.wrapRestoredHeight + "px")
   }
 } finally {
   if ($null -eq $oldReport) { Remove-Item Env:OVERLAY_UI_TEST_REPORT -ErrorAction SilentlyContinue } else { $env:OVERLAY_UI_TEST_REPORT = $oldReport }

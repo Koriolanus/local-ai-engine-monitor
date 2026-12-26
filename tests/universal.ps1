@@ -119,6 +119,8 @@ try {
   [void](Start-Mock $mockFile "ollama-ps503" $ps503Port)
   $v034Port = Get-FreePort; $v034Url = "http://127.0.0.1:" + $v034Port
   [void](Start-Mock $mockFile "ollama-runner-v034" $v034Port)
+  $unloadPort = Get-FreePort; $unloadUrl = "http://127.0.0.1:" + $unloadPort
+  [void](Start-Mock $mockFile "ollama-unload" $unloadPort)
   $badQueuePort = Get-FreePort; $badQueueUrl = "http://127.0.0.1:" + $badQueuePort
   [void](Start-Mock $mockFile "comfy-badqueue" $badQueuePort)
   $polyPort = Get-FreePort; $polyUrl = "http://127.0.0.1:" + $polyPort
@@ -341,6 +343,15 @@ try {
   Assert-True ($null -ne $n2.LiveTps -and [double]$n2.LiveTps -gt 0 -and $n2.Live -and [math]::Abs([double]$n2.MainTps - [double]$n2.LiveTps) -lt 0.001) "Ollama 0.34 wrapped slot counter produces live tok/s"
   $nv2 = Format-OllamaView $n2
   Assert-True ($nv2.State -eq "generating" -and $nv2.MainUnit -eq "tok/s" -and $nv2.MainValue -ne "—" -and $nv2.Aux2 -eq "reasoncritic-7b:latest") "Ollama 0.34 live rate reaches formatted view for single resident model"
+  # Explicit stop action: only POST keep_alive=0 to /api/generate for each resident model.
+  $unload = Invoke-OllamaModelUnload $unloadUrl 900
+  Assert-True ($unload.Ok -and @($unload.Unloaded).Count -eq 2 -and @($unload.Errors).Count -eq 0) "Ollama graceful unload reports both resident models unloaded"
+  $unloadParsed = (Invoke-WebRequest ($unloadUrl + "/__unloads") -UseBasicParsing -TimeoutSec 5).Content | ConvertFrom-Json
+  $unloadSeen = @($unloadParsed | ForEach-Object { $_ })
+  Assert-True ($unloadSeen.Count -eq 2) "one unload POST per resident model, no duplicate requests"
+  Assert-True ($unloadSeen[0].model -eq "reasoncritic-7b:latest" -and $unloadSeen[1].model -eq "qwen3-embedding:0.6b") "unload targets each official model name"
+  Assert-True ($unloadSeen[0].keep_alive -eq 0 -and $unloadSeen[1].keep_alive -eq 0) "unload sends keep_alive=0, never a generation prompt"
+  Assert-True (@($unloadSeen | Where-Object { $_.PSObject.Properties.Name -contains "prompt" }).Count -eq 0) "unload request contains no prompt or arbitrary generation"
   $noDecDesc = @{ Id = "llamacpp|" + $noDecodedUrl; Kind = "llamacpp"; Name = "llama.cpp"; Url = $noDecodedUrl; Port = $noDecodedPort; Pid = 0; EndpointDisplay = ("127.0.0.1:" + $noDecodedPort); Configured = $false; ChildUrls = @() }
   $sw.Restart()
   $n1 = Get-LlamaSnapshot $noDecDesc; $nt1 = $sw.Elapsed.TotalSeconds

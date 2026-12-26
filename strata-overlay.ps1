@@ -1,8 +1,10 @@
 ﻿# strata-overlay.ps1 — universal compact always-on-top translucent local AI engine monitor.
+# v2.2.0: explicit "Stop engines and exit" control for verified local adapters, plus -StopEngines.
 # v2.1.1: adaptive wrapped details, fresh-only vLLM/SGLang rates, current Ollama runner telemetry.
 # v2.1.0: discovers local engines via loopback API signatures and read-only process inspection,
 # keeps the rich PolyStrata view and adds Ollama, llama.cpp, ComfyUI, LM Studio/OpenAI-compatible
-# adapters plus a process-only fallback. No engine internals are changed or controlled.
+# adapters plus a process-only fallback. Polling is read-only; only the explicit stop button/flag
+# unloads models and terminates verified adapters that this monitor itself can control.
 # Control: drag by header, wheel = opacity, – = collapse to strip, X / Esc = close,
 # ‹ › = switch/pin engine, click the position chip = return to auto selection.
 #
@@ -20,6 +22,7 @@ param(
   [string]$Engine = "",
   [string[]]$ExtraEndpoint = @(),
   [string]$LmsPath = "",
+  [switch]$StopEngines,
   [switch]$UiSelfTest
 )
 $ErrorActionPreference = "Stop"
@@ -157,7 +160,7 @@ function Invoke-HttpResponse([string]$url, [int]$timeoutMs = 1200, [string]$apiK
     $req.Accept = "application/json"
     $req.Proxy = [System.Net.GlobalProxySelection]::GetEmptyWebProxy()
     $req.KeepAlive = $false
-    $req.UserAgent = "EngineOverlay/2.1.1"
+    $req.UserAgent = "EngineOverlay/2.2.0"
     if ($apiKey) { $req.Headers.Add("Authorization", "Bearer " + $apiKey) }
     $resp = $req.GetResponse()
     $result.Status = [int]$resp.StatusCode
@@ -197,6 +200,38 @@ function Invoke-HttpText([string]$url, [int]$timeoutMs = 900, [string]$apiKey = 
   $r = Invoke-HttpResponse $url $timeoutMs $apiKey
   if ($r.RawOk -and $r.Text) { return [string]$r.Text }
   return $null
+}
+function Invoke-HttpPostJson([string]$url, $payload, [int]$timeoutMs = 1200) {
+  # Used only by the explicit stop action to ask a local engine to unload its models.
+  $req = $null; $resp = $null; $body = $null; $reader = $null
+  try {
+    $req = [System.Net.HttpWebRequest]::Create([Uri]$url)
+    $req.Method = "POST"
+    $req.Timeout = $timeoutMs
+    $req.ReadWriteTimeout = $timeoutMs
+    $req.ContentType = "application/json"
+    $req.Accept = "application/json"
+    $req.Proxy = [System.Net.GlobalProxySelection]::GetEmptyWebProxy()
+    $req.KeepAlive = $false
+    $req.UserAgent = "EngineOverlay/2.2.0"
+    $bytes = [System.Text.Encoding]::UTF8.GetBytes(($payload | ConvertTo-Json -Compress -Depth 6))
+    $req.ContentLength = $bytes.Length
+    $body = $req.GetRequestStream()
+    $body.Write($bytes, 0, $bytes.Length)
+    $body.Dispose(); $body = $null
+    $resp = $req.GetResponse()
+    $reader = New-Object System.IO.StreamReader($resp.GetResponseStream(), [System.Text.Encoding]::UTF8)
+    $txt = $reader.ReadToEnd()
+    $result = @{ Ok = $true; Status = [int]$resp.StatusCode; Text = [string]$txt }
+    try { $result.Json = ($txt | ConvertFrom-Json) } catch { }
+    return $result
+  } catch {
+    return @{ Ok = $false; Status = 0; Text = ""; Json = $null }
+  } finally {
+    if ($body) { try { $body.Dispose() } catch { } }
+    if ($reader) { try { $reader.Dispose() } catch { } }
+    if ($resp) { try { $resp.Close() } catch { } }
+  }
 }
 function ConvertFrom-PrometheusText([string]$text) {
   $metrics = @{}
@@ -421,7 +456,7 @@ function Get-ProcessClassification($p) {
   if ($name -match '^llama-(cli|run|bench|perplexity|completion)$') { return @{ Hint = "llamacpp-cli"; Label = "llama.cpp CLI"; ProcessOnly = $true } }
   if ($name -eq "strata-poly") { return @{ Hint = "strata-engine"; Label = "PolyStrata engine"; ProcessOnly = $true } }
   if ($name -match '^koboldcpp') { return @{ Hint = "openai"; Label = "KoboldCpp"; ProcessOnly = $false } }
-  if ($name -in @("lm studio", "lmstudio", "lms", "lms-server")) { return @{ Hint = "lmstudio"; Label = "LM Studio"; ProcessOnly = $false } }
+  if ($name -in @("lm studio", "lmstudio", "lms", "lms-server", "llmster")) { return @{ Hint = "lmstudio"; Label = "LM Studio"; ProcessOnly = $false } }
   if ($name -in @("jan", "jan-cli")) { return @{ Hint = "openai"; Label = "Jan"; ProcessOnly = $false } }
   if ($name -eq "gpt4all") { return @{ Hint = "openai"; Label = "GPT4All"; ProcessOnly = $false } }
   if ($name -match '^llamafile') { return @{ Hint = "openai"; Label = "llamafile"; ProcessOnly = $false } }
@@ -447,7 +482,7 @@ function Get-ProcessClassification($p) {
   return $null
 }
 function Get-TrackedProcesses {
-  $names = @("ollama.exe", "ollama app.exe", "llama-server.exe", "llama-cli.exe", "llama-run.exe", "llama-bench.exe", "strata-poly.exe", "koboldcpp.exe", "lms.exe", "LM Studio.exe", "lmstudio.exe", "jan.exe", "gpt4all.exe", "llamafile.exe", "vllm.exe", "sglang.exe", "text-generation-launcher.exe", "tabbyapi.exe", "local-ai.exe", "mlx_lm.exe", "mistralrs.exe", "tensorrt_llm.exe", "comfyui.exe", "python.exe", "pythonw.exe", "python3.exe", "node.exe", "bun.exe", "deno.exe")
+  $names = @("ollama.exe", "ollama app.exe", "llama-server.exe", "llama-cli.exe", "llama-run.exe", "llama-bench.exe", "strata-poly.exe", "koboldcpp.exe", "lms.exe", "lms-server.exe", "llmster.exe", "LM Studio.exe", "lmstudio.exe", "jan.exe", "gpt4all.exe", "llamafile.exe", "vllm.exe", "sglang.exe", "text-generation-launcher.exe", "tabbyapi.exe", "local-ai.exe", "mlx_lm.exe", "mistralrs.exe", "tensorrt_llm.exe", "comfyui.exe", "python.exe", "pythonw.exe", "python3.exe", "node.exe", "bun.exe", "deno.exe")
   $filter = (($names | ForEach-Object { "Name='" + $_ + "'" }) -join " OR ")
   try {
     $ps = @(Get-CimInstance Win32_Process -Filter $filter -ErrorAction Stop)
@@ -2530,9 +2565,247 @@ function Get-RequestedView($state) {
   return $null
 }
 
+# ---- explicit local engine control (only user-initiated stop) ----------------
+function Get-StopNormalizedName([string]$name) {
+  if (-not $name) { return "" }
+  return [System.IO.Path]::GetFileNameWithoutExtension($name.Trim()).ToLowerInvariant()
+}
+function Get-ProcessTreeNodes([int]$rootPid, $processes) {
+  $byParent = @{}
+  foreach ($p in @($processes)) {
+    if ($null -eq $p) { continue }
+    $parent = [int]$p.ParentProcessId
+    if (-not $byParent.ContainsKey($parent)) { $byParent[$parent] = New-Object System.Collections.ArrayList }
+    [void]$byParent[$parent].Add($p)
+  }
+  $root = $null
+  foreach ($p in @($processes)) { if ([int]$p.ProcessId -eq $rootPid) { $root = $p; break } }
+  if ($null -eq $root) { return @() }
+  $nodes = New-Object System.Collections.ArrayList
+  $pending = @(@{ Proc = $root; Depth = 0 }); $seen = @{ $rootPid = $true }
+  for ($i = 0; $i -lt $pending.Count; $i++) {
+    $item = $pending[$i]; [void]$nodes.Add($item)
+    $children = $null
+    if ($byParent.ContainsKey([int]$item.Proc.ProcessId)) { $children = $byParent[[int]$item.Proc.ProcessId] }
+    if ($null -eq $children) { continue }
+    foreach ($child in @($children)) {
+      $cid = [int]$child.ProcessId
+      if ($cid -le 0 -or $seen.ContainsKey($cid)) { continue }
+      $seen[$cid] = $true
+      $pending += @{ Proc = $child; Depth = ([int]$item.Depth + 1) }
+    }
+  }
+  return @($nodes.ToArray() | Sort-Object @{ Expression = { [int]$_.Depth }; Descending = $true })
+}
+function Stop-VerifiedProcessTree([int]$RootPid, [string[]]$AllowedNames, [string]$ExpectedCreation = "", $Processes = $null, [int[]]$ProtectedPids = @()) {
+  # Caller must first identify the engine through its API. This second gate rejects a
+  # stale/recycled PID or an unexpected executable name before terminating anything.
+  $out = @{ Success = $false; AlreadyStopped = $false; StoppedPids = @(); Errors = @(); Reason = "" }
+  if ($RootPid -le 0) { $out.Reason = "invalid-pid"; return $out }
+  if ($null -eq $Processes) { $Processes = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue) }
+  $root = $null
+  foreach ($p in @($Processes)) { if ([int]$p.ProcessId -eq $RootPid) { $root = $p; break } }
+  if ($null -eq $root) { $out.Success = $true; $out.AlreadyStopped = $true; $out.Reason = "already-gone"; return $out }
+  $rootName = Get-StopNormalizedName ([string]$root.Name)
+  $allowed = @($AllowedNames | ForEach-Object { Get-StopNormalizedName ([string]$_) } | Where-Object { $_ })
+  if ($allowed -notcontains $rootName) { $out.Reason = "identity-mismatch"; return $out }
+  if ($ExpectedCreation -and [string]$root.CreationDate -ne $ExpectedCreation) { $out.Reason = "creation-mismatch"; return $out }
+  $protected = @($PID) + @($ProtectedPids | Where-Object { $_ -gt 0 })
+  if ($protected -contains $RootPid) { $out.Reason = "protected-pid"; return $out }
+  $nodes = @(Get-ProcessTreeNodes $RootPid $Processes)
+  foreach ($node in $nodes) {
+    $proc = $node.Proc; $targetPid = [int]$proc.ProcessId
+    if ($protected -contains $targetPid) { $out.Errors += ("refused protected pid " + $targetPid); continue }
+    try {
+      $live = Get-Process -Id $targetPid -ErrorAction SilentlyContinue
+      if ($null -ne $live) { Stop-Process -Id $targetPid -Force -ErrorAction Stop; $out.StoppedPids += $targetPid }
+    } catch {
+      if (Get-Process -Id $targetPid -ErrorAction SilentlyContinue) { $out.Errors += ("pid " + $targetPid + ": " + $_.Exception.Message) }
+    }
+  }
+  $wait = [Diagnostics.Stopwatch]::StartNew()
+  while ($wait.ElapsedMilliseconds -lt 1800 -and $null -ne (Get-Process -Id $RootPid -ErrorAction SilentlyContinue)) { Start-Sleep -Milliseconds 80 }
+  $alive = ($null -ne (Get-Process -Id $RootPid -ErrorAction SilentlyContinue))
+  $out.Success = (-not $alive)
+  if ($alive) { $out.Reason = "still-running" } elseif ($out.Reason -eq "") { $out.Reason = "stopped" }
+  return $out
+}
+function Invoke-CaptureProcess([string]$Exe, [string]$Arguments, [int]$TimeoutMs = 5000) {
+  $proc = $null
+  try {
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $Exe; $psi.Arguments = $Arguments; $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
+    $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true
+    $proc = New-Object System.Diagnostics.Process; $proc.StartInfo = $psi
+    if (-not $proc.Start()) { return @{ Ok = $false; ExitCode = -1; StdOut = ""; StdErr = "start failed"; TimedOut = $false } }
+    $outTask = $proc.StandardOutput.ReadToEndAsync(); $errTask = $proc.StandardError.ReadToEndAsync()
+    if (-not $proc.WaitForExit($TimeoutMs)) { try { $proc.Kill() } catch { }; return @{ Ok = $false; ExitCode = -1; StdOut = ""; StdErr = "timeout"; TimedOut = $true } }
+    return @{ Ok = ($proc.ExitCode -eq 0); ExitCode = $proc.ExitCode; StdOut = [string]$outTask.Result; StdErr = [string]$errTask.Result; TimedOut = $false }
+  } catch {
+    return @{ Ok = $false; ExitCode = -1; StdOut = ""; StdErr = $_.Exception.Message; TimedOut = $false }
+  } finally { if ($proc) { try { $proc.Dispose() } catch { } } }
+}
+function Get-DockerStopContainers([int]$Port, [int]$TimeoutMs = 4500) {
+  $cmd = Get-Command "docker.exe" -ErrorAction SilentlyContinue
+  if (-not $cmd) { return @{ Ok = $false; Containers = @(); Error = "docker CLI unavailable" } }
+  $fmt = 'ps --filter "publish=' + $Port + '" --format "{{.ID}}|{{.Names}}|{{.Image}}|{{.Ports}}"'
+  $r = Invoke-CaptureProcess ([string]$cmd.Source) $fmt $TimeoutMs
+  if (-not $r.Ok) { return @{ Ok = $false; Containers = @(); Error = ([string]$r.StdErr).Trim() } }
+  $items = @()
+  foreach ($line in ([string]$r.StdOut -split "`r?`n")) {
+    if (-not $line.Trim()) { continue }
+    $parts = $line -split '\|', 4
+    if ($parts.Count -lt 4 -or $parts[0] -notmatch '^[0-9a-fA-F]{6,64}$') { continue }
+    $map = [regex]::Escape([string]$Port)
+    if ($parts[3] -notmatch ('(?:^|,\s*)[^,\s]*:' + $map + '->')) { continue }
+    $items += @{ Id = [string]$parts[0]; Name = [string]$parts[1]; Image = [string]$parts[2]; Ports = [string]$parts[3] }
+  }
+  return @{ Ok = $true; Containers = @($items); Error = "" }
+}
+function Get-ProcessStopRoot($rootPid, $processes, [string[]]$FamilyNames) {
+  $family = @($FamilyNames | ForEach-Object { Get-StopNormalizedName ([string]$_) })
+  $byPid = @{}; foreach ($p in @($processes)) { $byPid[[int]$p.ProcessId] = $p }
+  $curPid = [int]$rootPid; $cur = $null
+  if ($byPid.ContainsKey($curPid)) { $cur = $byPid[$curPid] }
+  for ($depth = 0; $depth -lt 8 -and $null -ne $cur; $depth++) {
+    $ppid = [int]$cur.ParentProcessId
+    if ($ppid -le 0 -or -not $byPid.ContainsKey($ppid)) { break }
+    $parent = $byPid[$ppid]
+    if ($family -notcontains (Get-StopNormalizedName ([string]$parent.Name))) { break }
+    $cur = $parent; $curPid = [int]$cur.ProcessId
+  }
+  return @{ Proc = $cur; Pid = $curPid }
+}
+function Get-EngineStopPlan($snaps, $processes = $null) {
+  if ($null -eq $processes) { $processes = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue) }
+  $byPid = @{}; foreach ($p in @($processes)) { $byPid[[int]$p.ProcessId] = $p }
+  $entries = @(); $skipped = @()
+  foreach ($snap in @($snaps)) {
+    if ($null -eq $snap -or -not [bool]$snap.Online -or [string]$snap.Kind -eq "process") { continue }
+    $label = [string]$snap.Name
+    if ([int]$snap.Pid -le 0) { $skipped += @{ Label = $label; Port = [int]$snap.Port; Reason = "pid-unavailable" }; continue }
+    $rootPid = [int]$snap.Pid
+    if (-not $byPid.ContainsKey($rootPid)) { $skipped += @{ Label = $label; Port = [int]$snap.Port; Reason = "process-not-found" }; continue }
+    $root = $byPid[$rootPid]; $cls = Get-ProcessClassification $root; $nameNorm = Get-StopNormalizedName ([string]$root.Name)
+    $kind = [string]$snap.Kind; $method = ""; $entryPid = $rootPid; $allowed = @($nameNorm); $entryRoot = $root
+    switch ($kind) {
+      "ollama" {
+        if ($cls -and $cls.Hint -eq "ollama") {
+          $top = Get-ProcessStopRoot $rootPid $processes @("ollama", "ollama app")
+          if ($null -ne $top.Proc) { $entryRoot = $top.Proc; $entryPid = [int]$top.Pid }
+          $allowed = @("ollama", "ollama app"); $method = "ollama-unload-tree"
+        }
+      }
+      "llamacpp" { if ($cls -and $cls.Hint -eq "llamacpp" -and -not $cls.ProcessOnly) { $method = "stop-tree" } }
+      "polystrata" { if ($cls -and ($cls.Hint -eq "polystrata" -or $cls.Hint -eq "strata-engine")) { $method = "stop-tree" } }
+      "comfyui" { if ($cls -and $cls.Hint -eq "comfyui") { $method = "stop-tree" } }
+      "lmstudio" {
+        $lmFamily = @("lm studio", "lmstudio", "lms", "lms-server", "llmster")
+        if ($lmFamily -contains $nameNorm -or $nameNorm -eq "llama-server" -or $nameNorm -eq "llama_server" -or ($cls -and $cls.Hint -eq "lmstudio")) {
+          $top = Get-ProcessStopRoot $rootPid $processes $lmFamily
+          if ($null -ne $top.Proc) { $entryRoot = $top.Proc; $entryPid = [int]$top.Pid }
+          $allowed = @($lmFamily) + @("llama-server", "llama_server"); $method = "lmstudio-cli-tree"
+        }
+      }
+      "openai" {
+        $flavor = [string]$snap.EngineFlavor
+        if ($flavor -eq "vllm" -or $flavor -eq "sglang") {
+          if ($nameNorm -match '^(com\.docker\.backend|docker|dockerd|docker desktop|docker-sandbox|vpnkit|wslrelay|wslhost|vmmem|vmmemwsl)$') { $method = "docker-stop" }
+          elseif ($cls -and -not $cls.ProcessOnly -and (($flavor -eq "vllm" -and $cls.Label -eq "vLLM") -or ($flavor -eq "sglang" -and $cls.Label -eq "SGLang"))) { $method = "stop-tree" }
+        }
+      }
+      default { }
+    }
+    if (-not $method) { $skipped += @{ Label = $label; Port = [int]$snap.Port; Reason = "not-stoppable" }; continue }
+    $entries += @{ Key = [string]$snap.Id; Engine = $label; Kind = $kind; Flavor = [string]$snap.EngineFlavor; Port = [int]$snap.Port; Url = [string]$snap.Url; Pid = $entryPid; Method = $method; AllowedNames = @($allowed | Select-Object -Unique); CreationDate = [string]$entryRoot.CreationDate; RootName = [string]$entryRoot.Name }
+  }
+  return @{ Entries = @($entries); Skipped = @($skipped) }
+}
+function Invoke-OllamaModelUnload([string]$Url, [int]$TimeoutMs = 1300) {
+  $out = @{ Ok = $false; Unloaded = @(); Errors = @() }
+  $base = $Url.TrimEnd("/")
+  $ps = Invoke-HttpJson ($base + "/api/ps") $TimeoutMs
+  $models = Get-Field $ps "models"
+  if ($null -eq $ps -or $null -eq $models) { $out.Errors += "/api/ps unavailable"; return $out }
+  $out.Ok = $true; $seen = @{}
+  foreach ($m in @(Get-List $models)) {
+    $name = [string](Pick (Get-Field $m "name") (Get-Field $m "model"))
+    if (-not $name -or $seen.ContainsKey($name)) { continue }
+    $seen[$name] = $true
+    $r = Invoke-HttpPostJson ($base + "/api/generate") @{ model = $name; keep_alive = 0 } ($TimeoutMs + 500)
+    if ($r.Ok) { $out.Unloaded += $name } else { $out.Errors += ("unload " + $name + " failed") }
+  }
+  return $out
+}
+function Invoke-LocalEngineStop($snaps, $processes = $null) {
+  $result = @{ Stopped = @(); Unloaded = @(); AlreadyStopped = @(); Skipped = @(); Errors = @(); Containers = @(); Notes = @() }
+  $plan = Get-EngineStopPlan $snaps $processes
+  $result.Skipped = @($plan.Skipped)
+  foreach ($entry in @($plan.Entries)) {
+    $label = ([string]$entry.Engine + " :" + [string]$entry.Port)
+    try {
+      if ($entry.Method -eq "docker-stop") {
+        $found = Get-DockerStopContainers ([int]$entry.Port)
+        if (-not $found.Ok) { $result.Errors += ($label + ": " + $found.Error); continue }
+        if (@($found.Containers).Count -eq 0) { $result.AlreadyStopped += ($label + " :container-not-found"); continue }
+        foreach ($c in @($found.Containers)) {
+          $r = Invoke-CaptureProcess "docker.exe" ("stop --time 10 " + [string]$c.Id) 18000
+          if ($r.Ok) { $result.Stopped += ($label + " :container " + $c.Name); $result.Containers += [string]$c.Name }
+          else { $result.Errors += ($label + " :docker stop " + $c.Name + " failed") }
+        }
+        continue
+      }
+      if ($entry.Method -eq "ollama-unload-tree") {
+        $u = Invoke-OllamaModelUnload ([string]$entry.Url)
+        foreach ($m in @($u.Unloaded)) { $result.Unloaded += [string]$m }
+        foreach ($e in @($u.Errors)) { $result.Notes += [string]$e }
+      }
+      $cliStopped = $false
+      if ($entry.Method -eq "lmstudio-cli-tree") {
+        $lms = Resolve-LmsCliPath
+        if ($lms) {
+          $r1 = Invoke-CaptureProcess $lms "server stop" 6000
+          if ($r1.Ok) { $cliStopped = $true } else { $result.Notes += ("lms server stop: " + ([string]$r1.StdErr).Trim()) }
+          $r2 = Invoke-CaptureProcess $lms "daemon down" 7000
+          if ($r2.Ok) { $cliStopped = $true } else { $result.Notes += ("lms daemon down: " + ([string]$r2.StdErr).Trim()) }
+          Start-Sleep -Milliseconds 250
+        }
+      }
+      $stop = Stop-VerifiedProcessTree ([int]$entry.Pid) @($entry.AllowedNames) ([string]$entry.CreationDate) $processes
+      if ($stop.Success) {
+        if ($stop.AlreadyStopped -and $cliStopped) { $result.Stopped += ($label + " :CLI") }
+        elseif ($stop.AlreadyStopped) { $result.AlreadyStopped += $label }
+        else { $result.Stopped += ($label + " :PID " + [string]$entry.Pid) }
+      } else { $result.Errors += ($label + ": " + $stop.Reason + " " + (@($stop.Errors) -join "; ")) }
+    } catch { $result.Errors += ($label + ": " + $_.Exception.Message) }
+  }
+  return $result
+}
+function Format-StopResultText($result) {
+  $lines = @("Stopped = " + @($result.Stopped).Count, "Unloaded = " + @($result.Unloaded).Count, "AlreadyStopped = " + @($result.AlreadyStopped).Count, "Skipped = " + @($result.Skipped).Count, "Errors = " + @($result.Errors).Count)
+  foreach ($x in @($result.Stopped)) { $lines += "StoppedItem = " + [string]$x }
+  foreach ($x in @($result.Unloaded)) { $lines += "UnloadedModel = " + [string]$x }
+  foreach ($x in @($result.AlreadyStopped)) { $lines += "AlreadyStoppedItem = " + [string]$x }
+  foreach ($x in @($result.Skipped)) { $lines += ("SkippedItem = " + [string]$x.Label + ":" + [string]$x.Port + " (" + [string]$x.Reason + ")") }
+  foreach ($x in @($result.Errors)) { $lines += "ErrorItem = " + [string]$x }
+  foreach ($x in @($result.Notes)) { $lines += "Note = " + [string]$x }
+  return ($lines -join [Environment]::NewLine)
+}
 
 # ---- headless entry points and test hook -------------------------------------
 if ($env:OVERLAY_LIBRARY_ONLY -eq "1" -or $env:OVERLAY_CORE_ONLY -eq "1") { return }
+if ($StopEngines) {
+  try {
+    $stopState = Get-MonitorState
+    $stopResult = Invoke-LocalEngineStop $stopState.Snaps
+    [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+    Write-Output (Format-StopResultText $stopResult)
+    if (@($stopResult.Errors).Count -gt 0) { exit 1 } else { exit 0 }
+  } catch {
+    [Console]::Error.WriteLine("stop failed: " + $_.Exception.Message)
+    exit 1
+  }
+}
 if ($Snapshot -or $List) {
   try {
     $state = Get-MonitorState
@@ -2621,6 +2894,7 @@ $script:Xaml = @'
           <Polyline x:Name="SparkLine" Stroke="#6EE7A7" StrokeThickness="1.5" StrokeLineJoin="Round"/>
         </Canvas>
         <StackPanel x:Name="Details" Margin="0,1,0,0"/>
+        <Button x:Name="StopBtn" Content="Остановить движки и выйти" Height="28" Margin="0,9,0,0" FontFamily="Segoe UI" FontSize="10.5" FontWeight="SemiBold" Foreground="#FCA5A5" Background="#24F87171" BorderBrush="#66F87171" BorderThickness="1" Cursor="Hand" Focusable="False" ToolTip="Выгрузить модели, остановить подтверждённые локальные движки и закрыть монитор"/>
       </StackPanel>
     </StackPanel>
   </Border>
@@ -2639,7 +2913,7 @@ $script:Ui = @{
   Root = & $nb "Root"; Dot = & $nb "Dot"; TitleText = & $nb "TitleText"; StateText = & $nb "StateText"; CloseBtn = & $nb "CloseBtn"; CollapseBtn = & $nb "CollapseBtn"; DragBar = & $nb "DragBar"
   SubRow = & $nb "SubRow"; SubText = & $nb "SubText"; IndexBtn = & $nb "IndexBtn"; PrevBtn = & $nb "PrevBtn"; NextBtn = & $nb "NextBtn"
   BodyPanel = & $nb "BodyPanel"; MainSpeed = & $nb "MainSpeed"; MainUnit = & $nb "MainUnit"; Aux1 = & $nb "Aux1"; Aux2 = & $nb "Aux2"
-  RightPanel = & $nb "RightPanel"; RightLabel = & $nb "RightLabel"; RightValue = & $nb "RightValue"; SparkCanvas = & $nb "SparkCanvas"; SparkLine = & $nb "SparkLine"; Details = & $nb "Details"
+  RightPanel = & $nb "RightPanel"; RightLabel = & $nb "RightLabel"; RightValue = & $nb "RightValue"; SparkCanvas = & $nb "SparkCanvas"; SparkLine = & $nb "SparkLine"; Details = & $nb "Details"; StopBtn = & $nb "StopBtn"
 }
 $bc = New-Object System.Windows.Media.BrushConverter
 $script:ToneBrushes = @{
@@ -2797,6 +3071,32 @@ $script:Update = {
 $script:Ui.DragBar.Add_MouseLeftButtonDown({ try { $script:Win.DragMove() } catch { } })
 $script:Ui.CloseBtn.Add_Click({ try { $script:Win.Close() } catch { } })
 $script:Ui.CollapseBtn.Add_Click({ try { Set-CollapsedState (-not $script:IsCollapsed) } catch { } })
+$script:Ui.StopBtn.Add_Click({
+  if ($script:StopInProgress) { return }
+  $proceed = $false
+  try {
+    $snaps = @()
+    if ($script:LastState -and $script:LastState.Snaps) { $snaps = @($script:LastState.Snaps) }
+    $preview = Get-EngineStopPlan $snaps
+    $targets = @($preview.Entries | ForEach-Object { "• " + [string]$_.Engine + " · порт " + [string]$_.Port } | Select-Object -Unique)
+    $message = "Остановить загруженные модели, локальные движки и закрыть монитор?"
+    if ($targets.Count -gt 0) { $message += "`n`nБудут остановлены:`n" + ($targets -join "`n") } else { $message += "`n`nСейчас не найдено движков, которые монитор умеет останавливать. Будет закрыт только сам монитор." }
+    $message += "`n`nНезавершённые запросы и загруженные модели будут остановлены. Системные службы, Docker Desktop, чужие и неопознанные процессы не затрагиваются."
+    $answer = [System.Windows.MessageBox]::Show($script:Win, $message, "Engine Monitor", [System.Windows.MessageBoxButton]::YesNo, [System.Windows.MessageBoxImage]::Warning, [System.Windows.MessageBoxResult]::No)
+    if ($answer -ne [System.Windows.MessageBoxResult]::Yes) { return }
+    $proceed = $true
+    $script:StopInProgress = $true
+    $script:Ui.StopBtn.IsEnabled = $false
+    $script:Ui.StopBtn.Content = "Останавливаю движки…"
+    $script:LastStopResult = $null
+    try {
+      $fresh = Get-MonitorState
+      $script:LastStopResult = Invoke-LocalEngineStop $fresh.Snaps
+    } catch {
+      try { Add-Content -LiteralPath $script:LogPath -Value ("{0} stop engines error: {1}" -f (Get-Date -Format "o"), $_.Exception.Message) -Encoding UTF8 } catch { }
+    }
+  } catch { } finally { if ($proceed) { try { $script:Win.Close() } catch { } } }
+})
 $script:Ui.NextBtn.Add_Click({
   try {
     $st = $script:LastState
@@ -2867,6 +3167,10 @@ if ($UiSelfTest) {
       $report.title = [string]$script:Ui.TitleText.Text
       $report.position = [string]$script:Ui.IndexBtn.Content
       $report.detailRows = $script:Ui.Details.Children.Count
+      $report.stopButtonText = [string]$script:Ui.StopBtn.Content
+      $report.stopButtonEnabled = [bool]$script:Ui.StopBtn.IsEnabled
+      $report.stopButtonTooltip = [string]$script:Ui.StopBtn.ToolTip
+      $report.stopButtonVisible = ($script:Ui.StopBtn.Visibility.ToString() -eq "Visible" -and [double]$script:Ui.StopBtn.ActualHeight -ge 24)
       if ($env:OVERLAY_UI_TEST_PNG) {
         try {
           $root = $script:Ui.Root
@@ -2948,7 +3252,8 @@ if ($UiSelfTest) {
         $script:Ui.IndexBtn.RaiseEvent((New-Object System.Windows.RoutedEventArgs([System.Windows.Controls.Button]::ClickEvent)))
         $report.indexCleared = (-not $script:ManualId)
       } finally { $script:Update = $savedUpdate }
-      $visualOk = ($report.title -eq "Ollama" -and $report.position -eq "1/3" -and $report.collapsed -and $report.restored -and $report.edgeDrift -lt 0.05 -and $report.collapseButton -eq "▢" -and $report.nextCorrect -and $report.prevCorrect -and $report.indexCleared)
+      $stopOk = ($report.stopButtonText -eq "Остановить движки и выйти" -and $report.stopButtonEnabled -and $report.stopButtonVisible -and $report.stopButtonTooltip -match "Выгрузить модели")
+      $visualOk = ($report.title -eq "Ollama" -and $report.position -eq "1/3" -and $report.collapsed -and $report.restored -and $report.edgeDrift -lt 0.05 -and $report.collapseButton -eq "▢" -and $report.nextCorrect -and $report.prevCorrect -and $report.indexCleared -and $stopOk)
       $closeMode = "button"
       if ($env:OVERLAY_UI_TEST_CLOSE_MODE -eq "esc") { $closeMode = "esc" }
       $report.closeMode = $closeMode

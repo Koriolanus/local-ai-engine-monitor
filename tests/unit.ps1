@@ -561,6 +561,72 @@ Assert-Eq (Invoke-HttpJson 'not a url' 200) $null "Malformed URL rejected"
 $unknown = Get-EngineSnapshot @{ Id = 'x|1'; Kind = 'mystery'; Name = 'x'; Url = 'http://127.0.0.1:1'; Port = 1; Pid = 0; EndpointDisplay = 'x' }
 Assert-True (-not $unknown.Online) "Unknown adapter degrades to offline"
 
+# --- explicit stop: only verified local adapters are planned/terminated --------
+function MakeStopProc([int]$id, [int]$parent, [string]$name, [string]$cmd, [string]$created = "2026-12-26T01:00:00") {
+  return [pscustomobject]@{ ProcessId = $id; ParentProcessId = $parent; Name = $name; CommandLine = $cmd; CreationDate = $created }
+}
+$sp = @(
+  (MakeStopProc 100 1 'llama-server.exe' 'C:\Ollama\lib\ollama\llama-server.exe --port 51370' 't100'),
+  (MakeStopProc 101 100 'worker.exe' 'child of llama' 't101'),
+  (MakeStopProc 102 101 'grandchild.exe' 'grandchild' 't102'),
+  (MakeStopProc 200 1 'python.exe' 'python -m http.server 8000' 't200'),
+  (MakeStopProc 300 1 'LM Studio.exe' 'C:\LM Studio\LM Studio.exe' 't300'),
+  (MakeStopProc 301 300 'llmster.exe' 'C:\LM Studio\llmster.exe daemon' 't301'),
+  (MakeStopProc 302 301 'llama-server.exe' 'C:\LM Studio\resources\llama-server.exe --port 1234' 't302'),
+  (MakeStopProc 500 499 'ollama.exe' 'C:\Ollama\ollama.exe serve' 't500'),
+  (MakeStopProc 499 1 'ollama app.exe' 'C:\Ollama\ollama app.exe' 't499'),
+  (MakeStopProc 501 500 'llama-server.exe' 'runner child' 't501'),
+  (MakeStopProc 600 1 'python.exe' 'python C:\ComfyUI\main.py --listen' 't600'),
+  (MakeStopProc 700 1 'python.exe' 'python D:\PolyStrata\server.py' 't700'),
+  (MakeStopProc 800 1 'python.exe' 'python -m vllm.entrypoints.openai.api_server --port 8000' 't800'),
+  (MakeStopProc 900 1 'com.docker.backend.exe' 'docker backend' 't900')
+)
+$treeNodes = @(Get-ProcessTreeNodes 100 $sp)
+Assert-True ($treeNodes.Count -eq 3 -and $treeNodes[0].Proc.Name -eq 'grandchild.exe' -and [int]$treeNodes[0].Depth -eq 2) "stop process tree discovers descendants deepest-first"
+$stopSnaps = @(
+  @{ Id = 'llama|100'; Kind = 'llamacpp'; Name = 'llama.cpp'; Online = $true; Pid = 100; Port = 51370; Url = 'http://127.0.0.1:51370'; EngineFlavor = '' },
+  @{ Id = 'generic|200'; Kind = 'openai'; Name = 'OpenAI API'; Online = $true; Pid = 200; Port = 8000; Url = 'http://127.0.0.1:8000'; EngineFlavor = '' },
+  @{ Id = 'lm|302'; Kind = 'lmstudio'; Name = 'LM Studio'; Online = $true; Pid = 302; Port = 1234; Url = 'http://127.0.0.1:1234'; EngineFlavor = '' },
+  @{ Id = 'ollama|500'; Kind = 'ollama'; Name = 'Ollama'; Online = $true; Pid = 500; Port = 11434; Url = 'http://127.0.0.1:11434'; EngineFlavor = '' },
+  @{ Id = 'comfy|600'; Kind = 'comfyui'; Name = 'ComfyUI'; Online = $true; Pid = 600; Port = 8188; Url = 'http://127.0.0.1:8188'; EngineFlavor = '' },
+  @{ Id = 'poly|700'; Kind = 'polystrata'; Name = 'PolyStrata'; Online = $true; Pid = 700; Port = 8080; Url = 'http://127.0.0.1:8080'; EngineFlavor = '' },
+  @{ Id = 'vllm|800'; Kind = 'openai'; Name = 'vLLM'; Online = $true; Pid = 800; Port = 8000; Url = 'http://127.0.0.1:8000'; EngineFlavor = 'vllm' },
+  @{ Id = 'sgl-docker|900'; Kind = 'openai'; Name = 'SGLang'; Online = $true; Pid = 900; Port = 30000; Url = 'http://127.0.0.1:30000'; EngineFlavor = 'sglang' },
+  @{ Id = 'proc|101'; Kind = 'process'; Name = 'worker'; Online = $true; Pid = 101; Port = 0; Url = ''; EngineFlavor = '' },
+  @{ Id = 'offline'; Kind = 'polystrata'; Name = 'PolyStrata'; Online = $false; Pid = 700; Port = 8080; Url = 'http://127.0.0.1:8080'; EngineFlavor = '' },
+  @{ Id = 'ghost'; Kind = 'llamacpp'; Name = 'llama.cpp'; Online = $true; Pid = 999; Port = 9999; Url = 'http://127.0.0.1:9999'; EngineFlavor = '' }
+)
+$stopPlan = Get-EngineStopPlan $stopSnaps $sp
+$byKey = @{}; foreach ($e in $stopPlan.Entries) { $byKey[$e.Kind + '|' + $e.Pid] = $e }
+Assert-True ($stopPlan.Entries.Count -eq 7) "stop plan includes only seven verified controllable online engines"
+Assert-True ($byKey['llamacpp|100'].Method -eq 'stop-tree' -and $byKey['llamacpp|100'].RootName -eq 'llama-server.exe') "stop plan accepts API-verified llama-server"
+Assert-True ($byKey['lmstudio|300'].Method -eq 'lmstudio-cli-tree' -and $byKey['lmstudio|300'].Port -eq 1234) "stop plan prefers graceful LM Studio CLI plus process-tree fallback"
+Assert-True ($byKey.ContainsKey('ollama|499') -and $byKey['ollama|499'].Method -eq 'ollama-unload-tree' -and $byKey['ollama|499'].Pid -eq 499) "stop plan includes Ollama app+serve+runner tree for unload then stop"
+Assert-True ($byKey['comfyui|600'].Method -eq 'stop-tree' -and $byKey['polystrata|700'].Method -eq 'stop-tree' -and $byKey['openai|800'].Method -eq 'stop-tree') "stop plan covers verified ComfyUI, PolyStrata and native vLLM"
+Assert-True ($byKey['openai|900'].Method -eq 'docker-stop' -and $byKey['openai|900'].Port -eq 30000) "Docker-published SGLang is stopped by container, never by killing shared Docker backend"
+$skipGeneric = @($stopPlan.Skipped | Where-Object { $_.Port -eq 8000 -and $_.Reason -eq 'not-stoppable' })
+$skipGhost = @($stopPlan.Skipped | Where-Object { $_.Port -eq 9999 -and $_.Reason -eq 'process-not-found' })
+Assert-True ($skipGeneric.Count -ge 1 -and $skipGhost.Count -eq 1) "generic OpenAI inventory and vanished PIDs are skipped with reasons"
+Assert-True (-not $stopPlan.Skipped.Reason.Contains('pid-unavailable') -and -not $byKey.ContainsKey('')) "offline and process-only fallbacks never enter kill list"
+$fakeResult = @{ Stopped = @('Ollama :11434 :PID 499'); Unloaded = @('reasoncritic-7b:latest'); AlreadyStopped = @(); Skipped = @($stopPlan.Skipped); Errors = @(); Notes = @() }
+$stopText = Format-StopResultText $fakeResult
+Assert-Match $stopText 'Stopped = 1' "stop report counts stopped engines"; Assert-Match $stopText 'UnloadedModel = reasoncritic-7b:latest' "stop report lists unloaded model"
+Assert-Match $stopText 'SkippedItem = OpenAI API:8000 \(not-stoppable\)' "stop report explains skipped unknown engine"
+$sleeper = Start-Process -FilePath "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -ArgumentList @('-NoProfile','-Command','Start-Sleep -Seconds 45') -PassThru -WindowStyle Hidden
+try {
+  $realProcs = @(Get-CimInstance Win32_Process)
+  $sleeperCim = @($realProcs | Where-Object { [int]$_.ProcessId -eq $sleeper.Id })[0]
+  $realCreated = [string]$sleeperCim.CreationDate
+  $wrongName = Stop-VerifiedProcessTree $sleeper.Id @('definitely-not-powershell') $realCreated $realProcs
+  Assert-True (-not $wrongName.Success -and $wrongName.Reason -eq 'identity-mismatch' -and $null -ne (Get-Process -Id $sleeper.Id -ErrorAction SilentlyContinue)) "stop guard refuses wrong executable identity without terminating it"
+  $wrongCreation = Stop-VerifiedProcessTree $sleeper.Id @('powershell') '1999-01-01T00:00:00' $realProcs
+  Assert-True (-not $wrongCreation.Success -and $wrongCreation.Reason -eq 'creation-mismatch' -and $null -ne (Get-Process -Id $sleeper.Id -ErrorAction SilentlyContinue)) "stop guard refuses recycled/stale PID creation time"
+  $protectedStop = Stop-VerifiedProcessTree $sleeper.Id @('powershell') $realCreated $realProcs -ProtectedPids @($sleeper.Id)
+  Assert-True (-not $protectedStop.Success -and $protectedStop.Reason -eq 'protected-pid' -and $null -ne (Get-Process -Id $sleeper.Id -ErrorAction SilentlyContinue)) "stop guard never terminates explicitly protected PID"
+  $goodStop = Stop-VerifiedProcessTree $sleeper.Id @('powershell') $realCreated $realProcs
+  Assert-True ($goodStop.Success -and -not $goodStop.AlreadyStopped -and $goodStop.StoppedPids -contains $sleeper.Id -and $null -eq (Get-Process -Id $sleeper.Id -ErrorAction SilentlyContinue)) "verified owned test process is terminated and observed gone"
+} finally { if (Get-Process -Id $sleeper.Id -ErrorAction SilentlyContinue) { Stop-Process -Id $sleeper.Id -Force -ErrorAction SilentlyContinue } }
+
 if ($script:Failures.Count -gt 0) {
   Write-Output ("UNIT FAIL: " + $script:Failures.Count + " of " + $script:Checks + " assertions failed.")
   exit 1

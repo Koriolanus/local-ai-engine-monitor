@@ -10,6 +10,7 @@ let slotsCalls = 0;
 let prefillCalls = 0;
 let vllmMetricCalls = 0;
 let sglangLoadCalls = 0;
+let unloadBodies = [];
 
 const ollamaPs = {
   models: [{
@@ -65,6 +66,10 @@ const server = http.createServer((req, res) => {
     res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
     return res.end(JSON.stringify({ authSeen }));
   }
+  if (mode === 'ollama-unload' && req.method === 'GET' && path === '/__unloads') {
+    res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+    return res.end(JSON.stringify(unloadBodies));
+  }
   if (mode === 'hang') { return; }
   if (req.headers.authorization) authSeen = true;
   const json = (code, body) => {
@@ -93,6 +98,21 @@ const server = http.createServer((req, res) => {
     if (path === '/slots') {
       slotsCalls++;
       return json(200, [{ id: 0, n_ctx: 16384, speculative: false, is_processing: true, id_task: 7 + slotsCalls, n_prompt_tokens: 286, n_prompt_tokens_processed: 26, n_prompt_tokens_cache: 5, next_token: [{ has_next_token: true, has_new_line: true, n_remain: 180 - slotsCalls * 15, n_decoded: 100 + slotsCalls * 15 }] }]);
+    }
+  }
+  if (mode === 'ollama-unload') {
+    if (req.method === 'GET' && path === '/api/version') return json(200, { version: '0.34.2-mock' });
+    if (req.method === 'GET' && path === '/api/ps') return json(200, { models: [{ name: 'reasoncritic-7b:latest', model: 'reasoncritic-7b:latest', size: 7614528223, size_vram: 6295713218, details: { family: 'qwen3', parameter_size: '8.2B', quantization_level: 'Q4_K_M' }, expires_at: '2099-12-25T23:59:00+03:00', context_length: 16384 }, { name: 'qwen3-embedding:0.6b', model: 'qwen3-embedding:0.6b', size: 2370652077, size_vram: 2370652077, details: { family: 'qwen3', parameter_size: '595.78M', quantization_level: 'Q8_0' }, expires_at: '2099-12-25T23:59:00+03:00', context_length: 4096 }] });
+    if (req.method === 'POST' && path === '/api/generate') {
+      let body = '';
+      req.on('data', chunk => { body += chunk; });
+      req.on('end', () => {
+        let parsed = null;
+        try { parsed = JSON.parse(body); } catch { }
+        unloadBodies.push(parsed || { parseError: true, chars: body.length });
+        json(200, { model: parsed?.model || '', created_at: '2026-12-26T00:00:00Z', done: true, done_reason: 'unload', response: '' });
+      });
+      return;
     }
   }
   if (mode === 'comfy-busy' || mode === 'comfy-idle') {
