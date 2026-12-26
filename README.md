@@ -6,6 +6,19 @@
 
 ![Монитор движков: Ollama, загруженная модель и переключатель 1/3](docs/preview.png)
 
+## Состав репозитория
+
+| Файл или папка | Назначение |
+|---|---|
+| `strata-overlay.ps1` | Сам продукт: один самодостаточный PowerShell 5.1/WPF-скрипт с адаптерами движков, автопоиском и интерфейсом |
+| `strata-overlay-launch.vbs` | Тихий запуск установленного виджета без консольного окна |
+| `PolyStrata-Overlay.bat` | Простой запуск из проводника; историческое имя сохранено для совместимости ярлыков |
+| `overlay.config.example.json` | Шаблон необязательной конфигурации; рабочая копия `overlay.config.json` остаётся локальной и игнорируется Git |
+| `Install-Shortcut.ps1` | Необязательное создание ярлыка на рабочем столе или в меню «Пуск» |
+| `docs/preview.png` | Настоящий рендер окна из скрытого UI-теста |
+| `tests/` | Модульные, интеграционные, smoke- и off-screen UI-проверки, а также локальные Node.js fixture-серверы; Node для работы виджета не нужен |
+| `LICENSE`, `.gitignore` | Лицензия MIT и правила исключения локальных настроек, логов и временных файлов |
+
 ## Что видно теперь
 
 | Движок / семейство | Как определяется | Что показывает | Чего честно не знает |
@@ -128,7 +141,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\strata-overlay.ps1 -NoDisc
 |---|---|---|---|
 | Зрелость / лицензия | молодой проект, MIT | активный, ~252★, MIT; main `661fdab` | молодой, 0★ на момент проверки, MIT; main `776ebe6`, релиз v0.1.0 |
 | Форма | прозрачный always-on-top **WPF-виджет**, zero-install PowerShell 5.1 | терминальный Rust/ratatui | Tauri/WebView2-виджет Windows 11, MSI |
-| Охват | PolyStrata, Ollama, llama.cpp, LM Studio native, generic OpenAI API, ComfyUI; процессный резерв | широкий LLM-набор: llama.cpp, Ollama (включая дочерний `/slots`), vLLM, SGLang, Strata и др.; **ComfyUI нет** | пять ручных профилей: llama.cpp, vLLM, Ollama, Strata, generic OpenAI; LAN-скан вручную; ComfyUI нет |
+| Охват | PolyStrata, Ollama, llama.cpp, LM Studio (REST и официальный CLI), vLLM, SGLang, generic OpenAI API, ComfyUI; процессный резерв | широкий LLM-набор: llama.cpp, Ollama (включая дочерний `/slots`), vLLM, SGLang, Strata и др.; **ComfyUI нет** | пять ручных профилей: llama.cpp, vLLM, Ollama, Strata, generic OpenAI; LAN-скан вручную; ComfyUI нет |
 | Автоподхват | loopback-слушатели + процессы + API-отпечатки; активность, автовыбор, ручной пин | процесс/argv-скан, затем HTTP-отпечатки; ручной rescan | автопоиск только в настройках, опрашивается один выбранный профиль |
 | Наше преимущество | Windows zero-install, один компактный оконный виджет и для LLM-серверов, и для ComfyUI; сворачивание в плашку; ручное переключение | — | — |
 | Чего у нас нет | графических панелей/алертов/экспорта и GPU через NVML; базовые runtime-метрики vLLM и SGLang теперь есть | — | — |
@@ -181,4 +194,6 @@ SGLang проверен по официальным исходникам зак�
 
 ### English summary
 
-**PolyStrata Overlay v2.1** is a compact, translucent, always-on-top Windows desktop widget that auto-discovers local AI engines. One self-contained Windows PowerShell 5.1/WPF script; no browser, installer or third-party runtime. It keeps the full PolyStrata metrics view and adds Ollama (residency; live decode and prefill estimates when its private llama-server child exposes `/slots`), llama.cpp (`/props` + `/slots`, independent two-poll decode and prefill deltas), **vLLM** (official `/metrics`: running/waiting, aggregate decode/prefill token deltas, KV-cache occupancy, token counters, TTFT histogram deltas), **SGLang** (official `/v1/loads?include=all`: aggregated running/waiting, decode/prefill cumulative deltas, KV occupancy, reported memory breakdown and engine `gen_throughput` fallback), ComfyUI (`/system_stats` + `/queue`), LM Studio native v1 with v0 fallback and optional official `lms` CLI enrichment (live phase/queue; passive completed-request tok/s, TTFT and token counts, clearly labelled as last/previous answer, never fabricated as live), generic OpenAI-compatible `/v1/models` inventory, and a read-only process-only fallback. Runtime flavor is accepted only when model ownership and telemetry identity agree. A background runspace performs all blocking I/O; the optional official LM Studio log subscriber keeps only numeric stats in memory and never renders or logs generated text. Auto-selection chooses active, then recently active, then loaded, then stable order; arrows pin a manual choice and the position chip returns to auto. `–` collapses to a thin status strip, `▢` restores, `✕`/`Esc` close, wheel changes opacity. Discovery is loopback-only; no engine control; the PolyStrata key is sent only to the configured URL and only after a Poly-compatible response/challenge. MIT licensed. Tests: `powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\run-tests.ps1` (Node.js only for local fixture servers).
+**PolyStrata Overlay v2.1.1** is a compact, translucent, always-on-top Windows desktop widget that auto-discovers local AI engines. It is one self-contained Windows PowerShell 5.1/WPF script with no browser, installer or third-party runtime. It keeps the full PolyStrata metrics view and adds **Ollama** (residency and live decode/prefill estimates from its private runner's `/slots`, including both object and array `next_token` forms), **llama.cpp** (`/props` + `/slots` with independent decode and prefill deltas), **vLLM** (official `/metrics`: running/waiting, aggregate decode and uncached prefill rates, KV-cache occupancy, token counters and explicitly scoped TTFT), **SGLang** (official `/v1/loads?include=all`: aggregated queues and KV, decode/prefill rates, periodic-snapshot averaging and a separately labelled official `gen_throughput` fallback), **LM Studio** native v1 with v0 fallback and optional official `lms` CLI enrichment (live phase and queue plus passive completed-answer tok/s, TTFT and token counts, clearly labelled as historical), **ComfyUI** (`/system_stats` + `/queue`), generic OpenAI-compatible inventory and a read-only process fallback.
+
+The v2.1.1 interface wraps explanatory rows at word boundaries and grows its own height so the bottom panel is never truncated mid-sentence. Rates are shown as current only on a fresh positive counter delta; idle or flat polls show `—`, TTFT never presents an old window as current, and multiple resident Ollama models are never falsely attributed to the first model in the list. A background runspace performs blocking I/O; the optional LM Studio log subscriber retains only numeric statistics in memory and never renders or logs generated text. Auto-selection chooses active, then recently active, then loaded engines; arrows pin a manual choice and the position chip returns to auto. `–` collapses to a strip, `▢` restores, `✕`/`Esc` closes and the wheel changes opacity. Discovery is loopback-only and read-only. Tests: `powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\run-tests.ps1` (Node.js only for the local fixture servers). MIT licensed.
