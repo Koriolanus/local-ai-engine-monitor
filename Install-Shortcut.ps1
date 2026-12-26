@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-  Creates a shortcut for the PolyStrata Overlay on the current user's desktop or Start Menu.
+  Creates a shortcut for Local AI Engine Monitor (formerly PolyStrata Overlay) on the current user's desktop or Start Menu.
 .DESCRIPTION
   No administrator rights are needed. Nothing is copied and no registry keys are written.
 .PARAMETER StartMenu
@@ -24,7 +24,7 @@ if (-not $Destination) {
   } else {
     $folder = [Environment]::GetFolderPath("Desktop")
   }
-  $Destination = Join-Path $folder "PolyStrata Overlay.lnk"
+  $Destination = Join-Path $folder "Local AI Engine Monitor.lnk"
 }
 $parent = Split-Path -Parent $Destination
 if ($parent -and -not (Test-Path -LiteralPath $parent)) { throw "Destination folder not found: $parent" }
@@ -34,7 +34,7 @@ $lnk = $wsh.CreateShortcut($Destination)
 $lnk.TargetPath = Join-Path $env:SystemRoot "System32\wscript.exe"
 $lnk.Arguments = '"' + $launcher + '"'
 $lnk.WorkingDirectory = $here
-$lnk.Description = "PolyStrata Overlay - compact live inference monitor"
+$lnk.Description = "Local AI Engine Monitor - universal local AI engine monitor"
 $lnk.IconLocation = (Join-Path $env:SystemRoot "System32\WindowsPowerShell\v1.0\powershell.exe") + ",0"
 $lnk.Save()
 Write-Output ("Shortcut created: " + $Destination)

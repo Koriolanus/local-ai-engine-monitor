@@ -1,6 +1,6 @@
-# PolyStrata Overlay — универсальный монитор локальных движков (v2.2.0)
+# Local AI Engine Monitor — универсальный монитор локальных движков (v2.2.0)
 
-Компактный полупрозрачный монитор **поверх всех окон Windows**, который сам находит запущенные локальные ИИ-движки и показывает выбранный. Историческое имя сохранено: проект вырос из монитора [PolyStrata](https://github.com/simplexai-labs/PolyStrata), и его подробный вид никуда не делся — он просто стал одним из адаптеров.
+Компактный полупрозрачный монитор **поверх всех окон Windows**, который сам находит запущенные локальные ИИ-движки и показывает выбранный. Ранее проект назывался PolyStrata Overlay: он вырос из монитора [PolyStrata](https://github.com/simplexai-labs/PolyStrata), который остался одним из адаптеров. Исторические имена файлов лаунчеров сохранены для совместимости существующих ярлыков.
 
 Один PowerShell-скрипт и WPF: без браузера, установщика, Electron и сторонних runtime-зависимостей. `docs/preview.png` — настоящий рендер окна из скрытого UI-теста, а не монтаж.
 
@@ -67,8 +67,8 @@
 Требования: Windows 10/11 и встроенный Windows PowerShell 5.1. Node.js нужен **только для тестов**, не для работы.
 
 ```powershell
-git clone https://github.com/Koriolanus/polystrata-overlay.git
-cd polystrata-overlay
+git clone https://github.com/Koriolanus/local-ai-engine-monitor.git
+cd local-ai-engine-monitor
 ```
 
 1. Запустите `PolyStrata-Overlay.bat` или `strata-overlay-launch.vbs` — консоль не появится, окно встанет справа вверху. Старое имя файлов сохранено для совместимости ярлыков.
@@ -142,7 +142,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\strata-overlay.ps1 -NoDisc
 
 Проверка prior art 25.12.2026 (подробный разбор с закреплёнными коммитами и исходниками сохранён в рабочих артефактах проекта; чужой код не копировался):
 
-| | **PolyStrata Overlay v2** | [DingoOz/llm-visuals](https://github.com/DingoOz/llm-visuals) | [aleksandrreva-eng/llama-monitor](https://github.com/aleksandrreva-eng/llama-monitor) |
+| | **Local AI Engine Monitor v2** | [DingoOz/llm-visuals](https://github.com/DingoOz/llm-visuals) | [aleksandrreva-eng/llama-monitor](https://github.com/aleksandrreva-eng/llama-monitor) |
 |---|---|---|---|
 | Зрелость / лицензия | молодой проект, MIT | активный, ~252★, MIT; main `661fdab` | молодой, 0★ на момент проверки, MIT; main `776ebe6`, релиз v0.1.0 |
 | Форма | прозрачный always-on-top **WPF-виджет**, zero-install PowerShell 5.1 | терминальный Rust/ratatui | Tauri/WebView2-виджет Windows 11, MSI |
@@ -202,6 +202,6 @@ SGLang проверен по официальным исходникам зак�
 
 ### English summary
 
-**PolyStrata Overlay v2.2.0** is a compact, translucent, always-on-top Windows desktop widget that auto-discovers local AI engines. It is one self-contained Windows PowerShell 5.1/WPF script with no browser, installer or third-party runtime. It keeps the full PolyStrata metrics view and adds **Ollama** (residency and live decode/prefill estimates from its private runner's `/slots`, including both object and array `next_token` forms), **llama.cpp** (`/props` + `/slots` with independent decode and prefill deltas), **vLLM** (official `/metrics`: running/waiting, aggregate decode and uncached prefill rates, KV-cache occupancy, token counters and explicitly scoped TTFT), **SGLang** (official `/v1/loads?include=all`: aggregated queues and KV, decode/prefill rates, periodic-snapshot averaging and a separately labelled official `gen_throughput` fallback), **LM Studio** native v1 with v0 fallback and optional official `lms` CLI enrichment (live phase and queue plus passive completed-answer tok/s, TTFT and token counts, clearly labelled as historical), **ComfyUI** (`/system_stats` + `/queue`), generic OpenAI-compatible inventory and a read-only process fallback.
+**Local AI Engine Monitor v2.2.0** (formerly PolyStrata Overlay) is a compact, translucent, always-on-top Windows desktop widget that auto-discovers local AI engines. It is one self-contained Windows PowerShell 5.1/WPF script with no browser, installer or third-party runtime. It keeps the full PolyStrata metrics view and adds **Ollama** (residency and live decode/prefill estimates from its private runner's `/slots`, including both object and array `next_token` forms), **llama.cpp** (`/props` + `/slots` with independent decode and prefill deltas), **vLLM** (official `/metrics`: running/waiting, aggregate decode and uncached prefill rates, KV-cache occupancy, token counters and explicitly scoped TTFT), **SGLang** (official `/v1/loads?include=all`: aggregated queues and KV, decode/prefill rates, periodic-snapshot averaging and a separately labelled official `gen_throughput` fallback), **LM Studio** native v1 with v0 fallback and optional official `lms` CLI enrichment (live phase and queue plus passive completed-answer tok/s, TTFT and token counts, clearly labelled as historical), **ComfyUI** (`/system_stats` + `/queue`), generic OpenAI-compatible inventory and a read-only process fallback.
 
 The interface wraps explanatory rows at word boundaries and grows its own height so the bottom panel is never truncated mid-sentence. Rates are shown as current only on a fresh positive counter delta; idle or flat polls show `—`, TTFT never presents an old window as current, and multiple resident Ollama models are never falsely attributed to the first model in the list. A background runspace performs blocking I/O; the optional LM Studio log subscriber retains only numeric statistics in memory and never renders or logs generated text. Auto-selection chooses active, then recently active, then loaded engines; arrows pin a manual choice and the position chip returns to auto. `–` collapses to a strip, `▢` restores, `✕`/`Esc` closes and the wheel changes opacity. Discovery and polling are loopback-only and passive. The single explicit control is the red **Stop engines and exit** button (also `-StopEngines`): after confirmation it requests Ollama keep-alive-zero model unloads, uses LM Studio's official stop commands where available, and terminates only API-verified local engine process trees or the specific Docker container publishing a recognized vLLM/SGLang port; unknown processes, Docker Desktop, images and volumes are untouched. Tests: `powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\run-tests.ps1` (Node.js only for the local fixture servers). MIT licensed.
